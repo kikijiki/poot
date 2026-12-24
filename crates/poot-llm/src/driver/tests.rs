@@ -110,6 +110,9 @@ pub(super) enum Variant {
     /// Nothing carried; the step may carry one padded per-row tensor ([`ROWS`], optional, bound when a
     /// row starts) of at most [`ROWS_EXTENT`] values.
     Rows,
+    /// One `StateRole::Blocked` (`axis = 2, ratio = 4`) `[seqs, 1, capacity / 4, 4]` state with no
+    /// `StateRole::Recurrent` companion: exercises `StatePolicy::seq_tokens` when `residency == KvOnly`.
+    Blocked,
 }
 
 /// The request input of the [`Variant::Rows`] family: a per-row I32 tensor padded to [`ROWS_EXTENT`].
@@ -127,6 +130,7 @@ impl Variant {
             Some("positional") => Self::Positional,
             Some("sectioned") => Self::Sectioned,
             Some("rows") => Self::Rows,
+            Some("blocked") => Self::Blocked,
             Some(_) => return None,
         })
     }
@@ -140,6 +144,7 @@ impl Variant {
             Self::Positional => "positional",
             Self::Sectioned => "sectioned",
             Self::Rows => "rows",
+            Self::Blocked => "blocked",
         }
     }
 
@@ -269,6 +274,24 @@ impl Model for Tiny {
                 )?;
                 step.carry(cache, b.binary(ElementwiseBinOp::Mul, cache, cache)?);
             }
+            Variant::Blocked => {
+                let nb = shape.capacity.get() / 4;
+                let blocks = step.blocked_state(
+                    &b,
+                    "toy.index_blocks",
+                    DType::F32,
+                    &[1, nb, 4],
+                    2,
+                    std::num::NonZeroU32::new(4).unwrap(),
+                )?;
+                let cur = blocks.current();
+                let spread = b.broadcast(
+                    b.reshape(b.slice(seed, 1, out - 1, out)?, vec![rows, 1, 1, 1])?,
+                    vec![rows, 1, nb, 4],
+                )?;
+                let next = b.binary(ElementwiseBinOp::Add, cur, spread)?;
+                step.carry_blocked(&b, blocks, next)?;
+            }
         }
         let mut logits =
             b.broadcast(b.reshape(seed, vec![rows, out, 1])?, vec![rows, out, VOCAB])?;
@@ -366,6 +389,13 @@ fn build_tiny(
                 program.carrying(StateSpec::recurrent("toy.state"))
             }
             Variant::Positional => program.carrying(StateSpec::kv()),
+            Variant::Blocked => program.carrying(StateSpec::new(
+                "toy.index_blocks",
+                StateRole::Blocked {
+                    axis: 2,
+                    ratio: std::num::NonZeroU32::new(4).unwrap(),
+                },
+            )),
         }
     };
     let mut step = program(ProgramId::STEP);

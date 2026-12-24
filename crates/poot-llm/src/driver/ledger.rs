@@ -49,6 +49,12 @@ pub(super) struct PreparedLedger {
     pub(super) target_residency: StateResidency,
     /// Whether the `draft` MTP program carries recurrent state.
     pub(super) mtp_residency: StateResidency,
+    /// Whether any prepared entry carries per-sequence token state outside the paged KV block pool
+    /// ([`poot_graph_ir::StatePolicy::seq_tokens`]).
+    pub(super) seq_tokens: bool,
+    /// Whether the target's `step` program carries per-sequence token state outside the paged KV
+    /// block pool.
+    pub(super) target_seq_tokens: bool,
     /// The caps published by the last `prepare`; `None` until one admitted a shape.
     pub(super) caps: Option<DriverCaps>,
     /// The token-row shapes `prepare_encode` admitted; `None` for a driver that serves none.

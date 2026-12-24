@@ -40,10 +40,10 @@
 
 use std::num::NonZeroU32;
 
-use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, StateRole, TensorType, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
 use poot_weights::{QsaRole, WeightId, WeightMap, WeightRole};
 
-use crate::components::attention::{BlockSelection, first_writes};
+use crate::components::attention::{BlockSelection, first_positions};
 use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::{NormParams, norm};
 use crate::components::rope::{RopeParams, apply_rope, apply_rope_sectioned, rope_rows};
@@ -210,14 +210,15 @@ fn block_keys(
     let span = touched * ratio;
     let ratio_i32 = ratio as i32;
 
-    let keys_in = b.state_input(
+    let keys_state = step.blocked_state(
+        b,
         &format!("kv.l{layer}.index_blocks"),
-        TensorType::f32(vec![rows, 1, nb, dim]),
-        StateRole::Blocked {
-            axis: 2,
-            ratio: p.granule,
-        },
+        DType::F32,
+        &[1, nb, dim],
+        2,
+        p.granule,
     )?;
+    let keys_in = keys_state.current();
     let tail_state = step.recurrent_state(
         b,
         &format!("kv.l{layer}.index_tail"),
@@ -270,7 +271,7 @@ fn block_keys(
     } else {
         Vec::new()
     };
-    for (row, &first) in first_writes(b, step)?.iter().enumerate() {
+    for (row, &first) in first_positions(b, step)?.iter().enumerate() {
         let part = |value: Traced| -> Result<Traced, TraceError> {
             Ok(if rows == 1 {
                 value
@@ -462,7 +463,7 @@ fn block_keys(
     };
     let keys_out = joined(keys_out)?;
     let tail_states: Vec<Traced> = tail_out.into_iter().map(joined).collect::<Result<_, _>>()?;
-    step.carry(keys_in, keys_out);
+    step.carry_blocked(b, keys_state, keys_out)?;
     if emit_positions {
         step.carry_recurrent_positions(b, tail_state, &tail_states)?;
     } else {

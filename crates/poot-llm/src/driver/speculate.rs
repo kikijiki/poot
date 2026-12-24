@@ -636,12 +636,12 @@ impl Driver<Serving> {
     }
 
     /// Whether a step runs its rows grouped by the tokens they feed, each group its own entry. A
-    /// recurrent state folds left padding into itself, and the hidden-state carry an MTP layer
-    /// reads is indexed by the step's columns, so a left-padded row would hand the layer the wrong
-    /// positions: both need every row at exactly its own width.
+    /// per-sequence token state (`Recurrent` or `Blocked`) computes over the step's token columns
+    /// and commits per sequence row, and the hidden-state carry an MTP layer reads is indexed by
+    /// the step's columns, so a left-padded row would hand either one dummy columns: both need
+    /// every row at exactly its own width.
     pub(super) fn groups_rows_by_width(&self) -> bool {
-        self.ledger.target_residency == StateResidency::Recurrent
-            || matches!(self.speculation.policy, DraftPolicy::Mtp { .. })
+        self.ledger.target_seq_tokens || matches!(self.speculation.policy, DraftPolicy::Mtp { .. })
     }
 
     /// Admit what a speculative round runs beyond the full-width window.

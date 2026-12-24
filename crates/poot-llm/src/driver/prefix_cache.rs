@@ -81,6 +81,9 @@ pub enum PrefixSkip {
     /// Recurrent state folds every token into a value a cached block does not hold, so a later
     /// request reusing the blocks would run without that state.
     RecurrentState,
+    /// Block-indexed state ([`poot_graph_ir::StateRole::Blocked`]) stores per-sequence entries a
+    /// cached KV block does not hold, so a later request reusing the blocks would run without them.
+    BlockedState,
     /// An MTP draft layer's cache at a block's last position was computed from the token after the
     /// block, which a later prompt sharing the block need not share: a cached block would hand it a
     /// wrong key and value, and a shared block cannot be rewritten.

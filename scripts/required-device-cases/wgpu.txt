@@ -96,6 +96,7 @@ poot-llm	driver::device_tests::packed_q5_0_gguf_generates_like_its_dense_twin_wg
 poot-llm	driver::device_tests::packed_q8_0_gguf_generates_like_its_dense_twin_wgpu
 poot-llm	driver::device_tests::paged_embeds_prompts_neither_reuse_nor_register_prefix_blocks_wgpu
 poot-llm	driver::device_tests::paged_four_rows_equal_the_recorded_literals_wgpu
+poot-llm	driver::device_tests::paged_qwen4exp_matches_contiguous_wgpu
 poot-llm	driver::device_tests::penalties_match_the_host_sampler_wgpu
 poot-llm	driver::device_tests::pooled_mixtral_decodes_the_recorded_tokens_with_evictions_wgpu
 poot-llm	driver::device_tests::pooled_mixtral_interleaves_chunks_prompts_and_resets_wgpu
@@ -245,7 +246,6 @@ poot-serve::bin/poot-serve	tests::lifecycle::device::an_encoder_checkpoint_serve
 poot-serve::bounded_drain_production	bounded_drain_production_completes_accepted_barrier_before_exit
 poot-serve::bounded_drain_production	bounded_drain_production_timeout_closes_accepted_barrier
 poot-serve::served_groups	a_model_without_an_mtp_layer_refuses_draft_mtp_startup_wgpu
-poot-serve::served_groups	a_paged_pool_refuses_the_qwen4exp_indexer_startup_wgpu
 poot-serve::served_groups	draft_with_a_larger_vocabulary_refuses_startup_wgpu
 poot-serve::served_groups	served_bloom_wgpu
 poot-serve::served_groups	served_deepseek2_wgpu
@@ -277,6 +277,7 @@ poot-serve::served_groups	served_qwen35_wgpu
 poot-serve::served_groups	served_qwen3_wgpu
 poot-serve::served_groups	served_qwen3moe_wgpu
 poot-serve::served_groups	served_qwen3next_wgpu
+poot-serve::served_groups	served_qwen4exp_wgpu
 poot-serve::served_groups	served_qwen_vl_caption_wgpu
 poot-serve::served_groups	served_qwen_vl_refusals_wgpu
 poot-serve::served_groups	served_sampled_request_returns_the_samplers_tokens_wgpu

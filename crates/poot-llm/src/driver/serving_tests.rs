@@ -633,6 +633,170 @@ fn release_skips_recurrent_state_and_registers_dense_prefixes() {
     );
 }
 
+/// POOT-1794 SC-001: a model carrying `StateRole::Blocked` (`ratio = 4`) WITHOUT `StateRole::Recurrent`
+/// stays `StateResidency::KvOnly` (`rollback == false`, `stale_hidden == true`), yet its
+/// `StatePolicy::seq_tokens` guard:
+/// 1. skips `PrefixCache` registration with `PrefixSkip::BlockedState` and reuses 0 tokens on a
+///    matching prompt (preventing cached `PoolSlots` KV blocks from pairing with an unpopulated
+///    `PoolSeqs` `index_blocks` row),
+/// 2. groups mixed-width multi-row steps (`prefill 4` + `decode 1`) into separate dispatches instead
+///    of left-padding the decode row with dummy columns,
+/// 3. aligns partial contiguous `Driver::resume` rewinds (`6` shared tokens of `8` resident) down to a
+///    whole `ratio = 4` block boundary (`4`), and
+/// 4. computes `paged_capacity_granule() = lcm(prefill_granule, BLOCK_SIZE, ratio)` and refuses
+///    paged capacities off `ratio`.
+#[test]
+fn blocked_only_state_skips_prefix_cache_groups_widths_and_aligns_resume() {
+    let prompt = prompt_of(35, 3);
+    let rig = paged_rig(RigOptions {
+        variant: Variant::Blocked,
+        granule: 6,
+        capacity: 48,
+        chunk: 6,
+        ..RigOptions::default()
+    });
+    assert_eq!(rig.driver.handle.capacity_granule().get(), 12);
+    assert_eq!(
+        rig.driver.handle.paged_capacity_granule().get(),
+        48,
+        "lcm(prefill_granule = 6, ratio = 4, BLOCK_SIZE = 16) = 48"
+    );
+
+    // Unaligned capacity (16 is a multiple of BLOCK_SIZE = 16, and NOT of granule=6? Check ratio = 4:
+    // capacity = 18 is not a multiple of ratio = 4 -> refused by `<dyn Model>::trace` with Granule(4)).
+    let unaligned = paged_rig(RigOptions {
+        variant: Variant::Blocked,
+        capacity: 18,
+        ..RigOptions::default()
+    });
+    let err = unaligned
+        .prepare(&ServingShapes {
+            layout: AdmittedKvLayout::Paged(pool(2, 1)),
+            rows: &[nz(1)],
+            heads: &[EntrySuffix::GREEDY],
+            warm: Warm::Prompts(&[]),
+            windows: &[],
+            adapters: &[],
+            chain: None,
+        })
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DriverError::Unsupported(Unsupported::Trace(TraceError::ShapeUnsupported {
+                reason: ShapeReason::Granule { granule: 4 },
+                ..
+            }))
+        ),
+        "{err:?}"
+    );
+
+    // 1. Prefix-cache skip under `StateResidency::KvOnly` + `StatePolicy::seq_tokens`.
+    let mut blocked = paged_rig(RigOptions {
+        variant: Variant::Blocked,
+        capacity: 64,
+        chunk: 4,
+        ..RigOptions::default()
+    })
+    .prepare(&ServingShapes {
+        layout: AdmittedKvLayout::Paged(pool(8, 2)),
+        rows: &[nz(1), nz(2)],
+        heads: &[EntrySuffix::GREEDY],
+        warm: Warm::Admitted,
+        windows: &[],
+        adapters: &[],
+        chain: None,
+    })
+    .unwrap();
+    assert_eq!(
+        blocked.driver.caps().unwrap().state,
+        crate::driver::StateResidency::KvOnly,
+        "Blocked without Recurrent needs no rollback residency"
+    );
+    assert_eq!(
+        finish_prompt(&mut blocked, &prompt),
+        (0, PrefixOutcome::Skipped(PrefixSkip::BlockedState))
+    );
+    assert_eq!(
+        finish_prompt(&mut blocked, &prompt).0,
+        0,
+        "Blocked-only model must not reuse cached KV blocks without index_blocks"
+    );
+
+    // 2. Mixed-width multi-row step (`prefill 4` beside `decode 1`) dispatches two unpadded entries
+    // (`groups_rows_by_width() == true`), never one left-padded 2-row `tokens = 4` entry.
+    let seq_decode = open_one(&mut blocked, &[5], AdapterRef::Base);
+    step_rows(&mut blocked, &mut [(seq_decode, PREFILL1, plain())]).unwrap();
+    let seq_prefill = open_one(&mut blocked, &[2, 3, 4, 5], AdapterRef::Base);
+    let steps_before = blocked.driver.stats().steps;
+    let mut s0 = plain();
+    let mut s1 = plain();
+    let mut mixed = [
+        StepRow {
+            seq: seq_prefill,
+            work: RowWork::Prefill { upto: 4 },
+            sampler: &mut s0,
+        },
+        StepRow {
+            seq: seq_decode,
+            work: DECODE,
+            sampler: &mut s1,
+        },
+    ];
+    let res = blocked.driver.step(&mut mixed).unwrap();
+    assert_eq!(res[0].consumed, 4);
+    assert_eq!(res[1].tokens.len(), 1);
+    let dispatches = blocked.driver.stats().steps - steps_before;
+    assert_eq!(
+        dispatches, 2,
+        "mixed-width Blocked rows must run in two width-grouped dispatches, not left-padded into one"
+    );
+    blocked.driver.commit(seq_prefill, 1, &mut s0).unwrap();
+    blocked.driver.commit(seq_decode, 1, &mut s1).unwrap();
+    blocked
+        .driver
+        .release(seq_prefill, Release::Finished)
+        .unwrap();
+    blocked
+        .driver
+        .release(seq_decode, Release::Finished)
+        .unwrap();
+
+    // 3. Contiguous `Driver::resume` rounds partial prefix reuse (`6` shared of `8` resident) down
+    // to a whole `ratio = 4` block boundary (`4`).
+    let mut contig = paged_rig(RigOptions {
+        variant: Variant::Blocked,
+        capacity: 64,
+        chunk: 4,
+        ..RigOptions::default()
+    })
+    .prepare(&ServingShapes {
+        layout: AdmittedKvLayout::Contiguous,
+        rows: &[nz(1)],
+        heads: &[EntrySuffix::GREEDY],
+        warm: Warm::Admitted,
+        windows: &[],
+        adapters: &[],
+        chain: None,
+    })
+    .unwrap();
+    let turn1 = [1u32, 2, 3, 4, 5, 6, 7, 8];
+    let seq = open_one(&mut contig, &turn1, AdapterRef::Base);
+    for upto in [4, 8] {
+        step_rows(
+            &mut contig,
+            &mut [(seq, RowWork::Prefill { upto }, plain())],
+        )
+        .unwrap();
+    }
+    // `turn1` + 1 committed pick = 9 tokens (`resident == 8`); `turn2` shares 6 tokens `[1..=6]`
+    // and diverges inside block 1 (`[4..8)`): `resume` must rewind to block boundary `4`.
+    let turn2 = [1u32, 2, 3, 4, 5, 6, 9, 10];
+    let reused = contig.driver.resume(seq, &turn2, 4).unwrap();
+    assert_eq!(reused, 4, "partial rewind aligns to Blocked ratio = 4");
+}
+
 /// POOT-1148: the KV write map is forward: one entry per flat token (`rows * width`), the pool slot the
 /// token's position reads through its sequence's block table, and -1 for a masked row, so the append costs the
 /// tokens and not the pool. Two live rows step in a three-row entry, at positions 0 and then 1, and in

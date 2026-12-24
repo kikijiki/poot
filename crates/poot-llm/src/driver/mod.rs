@@ -262,6 +262,13 @@ struct Prepared {
     carried: Vec<StateRole>,
 }
 
+/// What [`Driver::check_state_rows`] reads from a traced graph's carried-state policies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheckedState {
+    residency: StateResidency,
+    seq_tokens: bool,
+}
+
 /// What one slot binds: a tensor view, or a write map, which binds only as its checked type.
 enum Bound<'a> {
     Tensor(HostTensor),
@@ -533,8 +540,8 @@ impl Driver<Unprepared> {
             .model()
             .trace(&StepSpec::step(shape), options.trace)
             .map_err(Unsupported::Trace)?;
-        // Padding is masked out of attention and folded into a recurrent state.
-        let state_pads = Self::check_state_rows(handle, &graph, shape)? == StateResidency::KvOnly;
+        // Padding is masked out of attention and folded into a per-sequence token state.
+        let state_pads = !Self::check_state_rows(handle, &graph, shape)?.seq_tokens;
         Ok(chunks.split(
             split.wide_from,
             declared,
@@ -1038,7 +1045,10 @@ impl<S: State> Driver<S> {
             .trace(&spec, self.settings.options.trace)
             .map_err(Unsupported::Trace)?;
         let model_slots = bind::slot_keys(&graph);
-        let residency = Self::check_state_rows(&handle, &graph, key.shape)?;
+        let CheckedState {
+            residency,
+            seq_tokens,
+        } = Self::check_state_rows(&handle, &graph, key.shape)?;
         self.compose(FeatureSet::NONE.with_if(
             key.role == ModelRole::Draft && residency == StateResidency::Recurrent,
             Feature::RecurrentDraftState,
@@ -1142,6 +1152,13 @@ impl<S: State> Driver<S> {
         if key.role == ModelRole::Mtp && residency == StateResidency::Recurrent {
             self.ledger.mtp_residency = StateResidency::Recurrent;
             self.ledger.residency = StateResidency::Recurrent;
+        }
+        if key.role == ModelRole::Target && seq_tokens {
+            self.ledger.target_seq_tokens = true;
+            self.ledger.seq_tokens = true;
+        }
+        if key.role == ModelRole::Mtp && seq_tokens {
+            self.ledger.seq_tokens = true;
         }
         self.ledger.entries.insert(key, entry.clone());
         Ok(entry)
@@ -1279,13 +1296,15 @@ impl<S: State> Driver<S> {
     /// layout's state pool (a step's rows reach it through the state index inputs), the pool's slots for
     /// a paged KV pool. A hand-off value is the hidden-state carry: it must be the aval the step's
     /// [`StepShape::hidden`] names, and a step that asked for one must carry one. Returns the graph's
-    /// state residency, read from the policies' rollback flags, never from a family.
+    /// state residency and per-sequence token-state presence, read from the policies alone, never
+    /// from a family.
     fn check_state_rows(
         handle: &ModelHandle,
         graph: &Graph,
         shape: StepShape,
-    ) -> Result<StateResidency, Unsupported> {
+    ) -> Result<CheckedState, Unsupported> {
         let mut residency = StateResidency::KvOnly;
+        let mut seq_tokens = false;
         let mut carried = false;
         let mut recurrent_base = HashMap::new();
         let mut recurrent_pos = Vec::new();
@@ -1307,6 +1326,9 @@ impl<S: State> Driver<S> {
             }
             if policy.rollback {
                 residency = StateResidency::Recurrent;
+            }
+            if policy.seq_tokens {
+                seq_tokens = true;
             }
             if pair.role == StateRole::Recurrent
                 && let Some(name) = graph.meta(pair.input).name()
@@ -1400,7 +1422,10 @@ impl<S: State> Driver<S> {
             }
             None => {}
         }
-        Ok(residency)
+        Ok(CheckedState {
+            residency,
+            seq_tokens,
+        })
     }
 
     /// The value every slot of `entry` binds from `columns` and the rows of `frame`, by its binder

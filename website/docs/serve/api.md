@@ -130,10 +130,6 @@ The model is a safetensors directory or a **GGUF** checkpoint (one file, or a sp
 
 Families the server starts, from the engine plan over each registered family's fixture checkpoint on the reference SPIR-V target:
 
-`bert`, `bloom`, `deepseek2`, `deepseek3`, `deepseek32`, `deepseek4`, `gemma2`, `gemma3`, `gemma4`, `glm53_flash`, `gpt_oss`, `granite`, `idefics3`, `llama`, `minimax_m2`, `mpt`, `nemotron_h`, `olmo2`, `olmoe`, `phi3`, `qwen2`, `qwen2_5_vl`, `qwen3`, `qwen35`, `qwen3moe`, `qwen3next`, `smollm3`
-
-Families the engine plan refuses:
-
-- `qwen4exp`: refuses the paged serving shape: `PagedBlockedState`
+`bert`, `bloom`, `deepseek2`, `deepseek3`, `deepseek32`, `deepseek4`, `gemma2`, `gemma3`, `gemma4`, `glm53_flash`, `gpt_oss`, `granite`, `idefics3`, `llama`, `minimax_m2`, `mpt`, `nemotron_h`, `olmo2`, `olmoe`, `phi3`, `qwen2`, `qwen2_5_vl`, `qwen3`, `qwen35`, `qwen3moe`, `qwen3next`, `qwen4exp`, `smollm3`
 
 <!-- generated:served-families:end -->

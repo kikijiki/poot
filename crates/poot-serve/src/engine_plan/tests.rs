@@ -663,8 +663,17 @@ fn live_total(handle: &Arc<ModelHandle>, candidate: &Candidate) -> u64 {
 }
 
 fn candidates(handle: &Arc<ModelHandle>, args: &EngineArgs) -> Vec<Candidate> {
-    let max_seq = NonZeroUsize::new(args.max_seq.get().min(handle.config().max_positions)).unwrap();
-    domain(args.rows.unwrap(), max_seq)
+    let granule = if handle.schema().step().is_some() {
+        handle.paged_capacity_granule()
+    } else {
+        NonZeroUsize::MIN
+    };
+    let max_seq = if handle.schema().step().is_some() {
+        align_paged_max_seq(args.max_seq, handle.config().max_positions, granule)
+    } else {
+        NonZeroUsize::new(args.max_seq.get().min(handle.config().max_positions)).unwrap()
+    };
+    domain(args.rows.unwrap(), max_seq, granule)
 }
 
 /// Build the plan over `executor`, recording which backend choices `open` was called with.
@@ -3173,5 +3182,89 @@ fn engine_plan_with_decode_chain_prepares_tied_model_and_refuses_host_fed_encode
         ),
         "expected Incompatible(DecodeChain, PipelinePlacement), got {:?}",
         refused_pipeline.err()
+    );
+}
+
+/// POOT-1794 SC-001: `EnginePlan::build` and `domain` align `Workload::Generate` `max_seq` to
+/// `ModelHandle::paged_capacity_granule()` (`lcm(prefill_granule, BLOCK_SIZE, all Blocked ratios)`),
+/// including when a `StateRole::Blocked` ratio exceeds `BLOCK_SIZE = 16` (`ratio = 32` on real
+/// `Qwen4-35B-A3B`) and `--max-seq` or `max_positions` is off-granule.
+///
+/// Mutation: align only to `BLOCK_SIZE = 16` (or pass raw `args.max_seq` to `DriverOptions`);
+/// `--max-seq 48` and `--max-seq 200` on `qwen4exp` (`ratio = 32`) fail startup with
+/// `ShapeReason::Granule { granule: 32 }` or `PagedCapacityNotWholeBlocks`.
+#[test]
+fn engine_plan_aligns_paged_max_seq_and_domain_to_blocked_state_granule() {
+    let mut fixture = poot_models::test_support::family_fixtures::base(
+        poot_models::model::FamilyKey::new("qwen4exp"),
+    );
+    fixture.config["text_config"]["indexer_compress_ratio"] = serde_json::json!(32);
+    fixture.config["text_config"]["indexer_budget"] = serde_json::json!(64);
+    fixture.config["text_config"]["max_position_embeddings"] = serde_json::json!(500);
+    let dir = write_family_checkpoint("qwen4exp_ratio32", &fixture);
+    let registry = poot_models::registry::Registry::builtin().expect("builtin registry");
+    let handle = Arc::new(
+        ModelHandle::load(&dir, &registry, &poot_llm::driver::LoadOptions::default())
+            .expect("qwen4exp ratio=32 fixture loads"),
+    );
+    drop(dir);
+    assert_eq!(handle.paged_capacity_granule().get(), 32);
+
+    // 1. `--max-seq 48` (a multiple of BLOCK_SIZE = 16, NOT of ratio = 32) rounds up to 64.
+    let args_48 = args(BackendChoice::Wgpu)
+        .with_shape(Some(NonZeroUsize::MIN), NonZeroUsize::new(48).unwrap());
+    let health = EngineHealth::starting();
+    let (executor, _) = probe(spirv_target(), 0);
+    let (started_48, _) = build_with(&args_48, &handle, executor, roomy, &health);
+    let started_48 = started_48.expect("max_seq = 48 aligns up to 64 and starts");
+    assert_eq!(started_48.plan.caps.max_seq.get(), 64);
+    assert_eq!(
+        health.state(),
+        EngineState::Serving {
+            backend: "spirv-vulkan".to_string(),
+            rows: 1,
+            max_seq: 64,
+        }
+    );
+
+    // 2. `--max-seq 600` clamped to `max_positions = 500` aligns down to `480` (`15 * 32`), and
+    // every search candidate in `domain` (`480 -> 224 -> 128`) is a multiple of 32 and 16.
+    let args_600 = args(BackendChoice::Wgpu).with_shape(
+        Some(NonZeroUsize::new(2).unwrap()),
+        NonZeroUsize::new(600).unwrap(),
+    );
+    let search = candidates(&handle, &args_600);
+    let seqs: Vec<(usize, usize)> = search
+        .iter()
+        .map(|c| (c.rows.get(), c.max_seq.get()))
+        .collect();
+    assert_eq!(
+        seqs,
+        [(2, 480), (2, 224), (2, 128), (1, 480), (1, 224), (1, 128)]
+    );
+    assert!(
+        search.iter().all(|c| c.max_seq.get().is_multiple_of(32)),
+        "every candidate must be aligned to lcm(1, 16, 32) = 32"
+    );
+
+    // Tight budget admitting only the smallest `(1, 128)` candidate walks the full aligned domain
+    // without a single trace granule refusal.
+    let smallest_bytes = live_total(&handle, search.last().unwrap());
+    let tight = |_: &Observation| known(smallest_bytes + SUPPORT_RESERVE_BYTES);
+    let (executor, _) = probe(spirv_target(), 0);
+    let (fitted, _) = build_with(
+        &args_600,
+        &handle,
+        executor,
+        tight,
+        &EngineHealth::starting(),
+    );
+    let fitted = fitted.expect("tight budget settles on (1, 128)");
+    assert_eq!(
+        fitted.plan.workload,
+        Workload::Generate {
+            rows: NonZeroUsize::MIN,
+            max_seq: NonZeroUsize::new(128).unwrap(),
+        }
     );
 }

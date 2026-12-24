@@ -4275,6 +4275,110 @@ fn readmit_nemotron_h(choice: BackendChoice) {
     readmit_matches_generate(choice, "nemotron_h");
 }
 
+/// POOT-1794 SC-001: paged `qwen4exp` (`StateRole::Blocked` `index_blocks` + `StateRole::Recurrent`
+/// `index_tail` and `gdn`) matches single-row `AdmittedKvLayout::Contiguous` greedy generation
+/// token-for-token across wgpu, raw Vulkan, ROCm, and PTX:
+/// - multi-chunk prefill (`SERVING_CHUNK = 4` over 13-token `LONG`) mixed with concurrent decode,
+/// - 2-row batched decode (`batched_decode_steps >= 1`), and
+/// - sequence eviction and dirty slot reuse (`third` admitted into `short`'s slot while `long` is
+///   mid-decode, without zeroing `index_blocks`).
+///
+/// Reuses one opened executor via `into_executor()` so ROCm never reopens an executor in-process.
+fn paged_qwen4exp_matches_contiguous(choice: BackendChoice) {
+    let handle = family_handle("qwen4exp", NO_EOS);
+    let Some(executor) = open(choice) else {
+        return;
+    };
+    let (long_prompt, short_prompt, third_prompt): (&[u32], &[u32], &[u32]) =
+        (&LONG, &MEDIUM, &SHORT);
+    let short_new = 3;
+
+    let mut solo = Driver::new(
+        Arc::clone(&handle),
+        executor,
+        options(SERVING_CHUNK, SERVING_CAPACITY),
+    )
+    .unwrap()
+    .serve(AdmittedKvLayout::Contiguous);
+    let want_long = generate(&mut solo, long_prompt, SERVING_MAX_NEW, Sampler::greedy());
+    let want_short = generate(&mut solo, short_prompt, short_new, Sampler::greedy());
+    let want_third = generate(&mut solo, third_prompt, SERVING_MAX_NEW, Sampler::greedy());
+    let executor = solo.into_executor().unwrap();
+
+    let paged_driver = Driver::new(
+        Arc::clone(&handle),
+        executor,
+        options(SERVING_CHUNK, SERVING_CAPACITY),
+    )
+    .unwrap();
+    let mut driver = prepare_serving(
+        paged_driver,
+        pool_shape(8, 2),
+        &[2],
+        &[EntrySuffix::GREEDY],
+        &[],
+    );
+    let mut lanes = vec![
+        Lane::open(&mut driver, long_prompt, SERVING_MAX_NEW, Sampler::greedy()).0,
+        Lane::open(&mut driver, short_prompt, short_new, Sampler::greedy()).0,
+    ];
+    let mut mixed = 0usize;
+    while !lanes[1].done() {
+        let p0 = lanes[0].prefilled < lanes[0].prompt.len();
+        let p1 = lanes[1].prefilled < lanes[1].prompt.len();
+        mixed += usize::from(p0 != p1);
+        step_lanes(&mut driver, &mut lanes, &[0, 1]);
+    }
+    assert_eq!(lanes[1].out, want_short, "qwen4exp: short sequence");
+    let outcome = driver.release(lanes[1].seq, Release::Finished).unwrap();
+    assert_eq!(
+        outcome,
+        PrefixOutcome::Skipped(PrefixSkip::RecurrentState),
+        "qwen4exp skips prefix registration"
+    );
+    assert!(
+        !lanes[0].done() && lanes[0].prefilled > 0,
+        "long sequence is mid-flight when third reuses slot 1"
+    );
+    lanes[1] = Lane::open(
+        &mut driver,
+        third_prompt,
+        SERVING_MAX_NEW,
+        Sampler::greedy(),
+    )
+    .0;
+    while lanes.iter().any(|l| !l.done()) {
+        let active: Vec<usize> = (0..lanes.len()).filter(|&i| !lanes[i].done()).collect();
+        if active.len() == 2 {
+            let p0 = lanes[0].prefilled < lanes[0].prompt.len();
+            let p1 = lanes[1].prefilled < lanes[1].prompt.len();
+            mixed += usize::from(p0 != p1);
+        }
+        step_lanes(&mut driver, &mut lanes, &active);
+    }
+    assert!(mixed >= 1, "at least one step mixed prefill and decode");
+    assert_eq!(
+        lanes[0].out, want_long,
+        "qwen4exp: long sequence beside slot reuse"
+    );
+    assert_eq!(
+        lanes[1].out, want_third,
+        "qwen4exp: re-admitted sequence in dirty slot 1"
+    );
+    batched_decode(driver.stats().batched_decode_steps);
+    for lane in &lanes {
+        driver.release(lane.seq, Release::Finished).unwrap();
+    }
+}
+
+per_backend!(
+    BackendChoice,
+    paged_qwen4exp_matches_contiguous,
+    paged_qwen4exp_matches_contiguous_wgpu,
+    paged_qwen4exp_matches_contiguous_rocm,
+    paged_qwen4exp_matches_contiguous_ptx
+);
+
 /// A prompt of two full blocks and a tail, and one that shares the first two blocks.
 fn shared_prompts() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let a: Vec<u32> = (0..35).map(|i| (i * 7 + 3) % 40).collect();

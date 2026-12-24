@@ -474,27 +474,30 @@ impl ModelHandle {
 
     /// The granule a sequence's cache capacity must be a multiple of: the least common multiple of
     /// [`ModelConfig::prefill_granule`] and every [`StateRole::Blocked`](poot_graph_ir::StateRole::Blocked)
-    /// block ratio the `step` program declares.
+    /// block ratio the model's `step` and `draft` programs declare.
     pub fn capacity_granule(&self) -> std::num::NonZeroUsize {
-        fn gcd(mut a: usize, mut b: usize) -> usize {
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            a
-        }
         let mut granule = self.config().prefill_granule.get();
-        if let Some(step) = self.model.schema().step() {
-            for state in step.states() {
+        let schema = self.model.schema();
+        for program in [schema.step(), schema.draft()].into_iter().flatten() {
+            for state in program.states() {
                 if let poot_graph_ir::StateRole::Blocked { ratio, .. } = state.role() {
-                    let ratio = ratio.get() as usize;
-                    let g = gcd(granule, ratio);
-                    granule = (granule / g)
-                        .checked_mul(ratio)
-                        .expect("capacity granule fits in usize");
+                    granule = lcm_usize(granule, ratio.get() as usize);
                 }
             }
         }
         std::num::NonZeroUsize::new(granule).expect("lcm of nonzeros is nonzero")
+    }
+
+    /// The granule a paged sequence's cache capacity must be a multiple of: the least common
+    /// multiple of [`Self::capacity_granule`] and [`BLOCK_SIZE`](super::block_table::BLOCK_SIZE), so
+    /// every paged step holds both whole KV pool blocks and whole [`StateRole::Blocked`](poot_graph_ir::StateRole::Blocked)
+    /// blocks.
+    pub fn paged_capacity_granule(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(lcm_usize(
+            self.capacity_granule().get(),
+            super::block_table::BLOCK_SIZE,
+        ))
+        .expect("lcm of nonzeros is nonzero")
     }
 
     /// The tokenizer and chat template built from the checkpoint.
@@ -525,6 +528,19 @@ impl ModelHandle {
     pub(crate) fn shared_store(&self) -> &Arc<WeightStore> {
         &self.store
     }
+}
+
+fn lcm_usize(a: usize, b: usize) -> usize {
+    fn gcd(mut x: usize, mut y: usize) -> usize {
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        x
+    }
+    let g = gcd(a, b);
+    (a / g)
+        .checked_mul(b)
+        .expect("capacity granule fits in usize")
 }
 
 #[cfg(test)]

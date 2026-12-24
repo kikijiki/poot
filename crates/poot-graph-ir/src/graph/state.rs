@@ -58,7 +58,8 @@ pub enum StateRows {
     /// The step's rows: a private cache, one row per step row.
     StepRows,
     /// The sequences a paged layout's state pool serves, one row each (the step's rows under a
-    /// contiguous layout).
+    /// contiguous layout): recurrent and block-indexed per-sequence states, the hidden-state carry,
+    /// the sampler history and the block table.
     PoolSeqs,
     /// The slots of a paged layout's KV pool, addressed through the step's slot maps (the step's rows
     /// under a contiguous layout).
@@ -84,6 +85,10 @@ pub struct StatePolicy {
     /// Whether only the host writes the value, never a program. Where two devices each hold a copy, the host
     /// writes both, so no program ever moves the value from one to the other.
     pub host_written: bool,
+    /// Whether a program writes the sequence's tokens into a per-sequence row rather than the paged
+    /// KV block pool, so skipping cached prefix blocks would leave the row unpopulated and
+    /// left-padding a step would feed padding columns into it.
+    pub seq_tokens: bool,
 }
 
 impl StateRole {
@@ -96,13 +101,23 @@ impl StateRole {
                 handoff: false,
                 stale_hidden: true,
                 host_written: false,
+                seq_tokens: false,
             },
-            StateRole::Positional { .. } | StateRole::Blocked { .. } => StatePolicy {
+            StateRole::Positional { .. } => StatePolicy {
                 rows: StateRows::StepRows,
                 rollback: false,
                 handoff: false,
                 stale_hidden: true,
                 host_written: false,
+                seq_tokens: false,
+            },
+            StateRole::Blocked { .. } => StatePolicy {
+                rows: StateRows::PoolSeqs,
+                rollback: false,
+                handoff: false,
+                stale_hidden: true,
+                host_written: false,
+                seq_tokens: true,
             },
             StateRole::Recurrent => StatePolicy {
                 rows: StateRows::PoolSeqs,
@@ -110,6 +125,7 @@ impl StateRole {
                 handoff: false,
                 stale_hidden: false,
                 host_written: false,
+                seq_tokens: true,
             },
             StateRole::Handoff => StatePolicy {
                 rows: StateRows::PoolSeqs,
@@ -117,6 +133,7 @@ impl StateRole {
                 handoff: true,
                 stale_hidden: false,
                 host_written: false,
+                seq_tokens: false,
             },
             StateRole::Sampler => StatePolicy {
                 rows: StateRows::PoolSeqs,
@@ -124,6 +141,7 @@ impl StateRole {
                 handoff: false,
                 stale_hidden: false,
                 host_written: false,
+                seq_tokens: false,
             },
             StateRole::BlockTable => StatePolicy {
                 rows: StateRows::PoolSeqs,
@@ -131,6 +149,7 @@ impl StateRole {
                 handoff: false,
                 stale_hidden: true,
                 host_written: true,
+                seq_tokens: false,
             },
         }
     }

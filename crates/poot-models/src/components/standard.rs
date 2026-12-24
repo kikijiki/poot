@@ -173,6 +173,22 @@ impl RecurrentState {
     }
 }
 
+/// One block-indexed per-sequence state a component continues ([`StateRole::Blocked`]): the carried
+/// pool (`[seqs, ..row_shape]` under [`KvLayout::Paged`], `[rows, ..row_shape]` under
+/// [`KvLayout::Contiguous`]) and the rows this step reads (`[rows, ..row_shape]`).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockedState {
+    pool: Traced,
+    current: Traced,
+}
+
+impl BlockedState {
+    /// The state the step's rows continue from, `[rows, ..row_shape]`.
+    pub fn current(&self) -> Traced {
+        self.current
+    }
+}
+
 impl Step {
     /// Declare the step's inputs on `b`: the token ids and their absolute positions, both
     /// `[rows, tokens]` I32, and under a paged layout the two slot maps.
@@ -347,8 +363,45 @@ impl Step {
         Ok(state)
     }
 
-    /// The pooled per-sequence state `name` declared with `role`: [`Self::recurrent_state`] and the
-    /// hidden-state carry differ only in the role the value is rolled back by.
+    /// The block-indexed state `name` ([`StateRole::Blocked`]), one `row_shape` row of `dtype` per
+    /// sequence with block entries along `axis` (of the full `[leading, ..row_shape]` value) at
+    /// `ratio` positions per block, as this step's rows continue it (`[rows, ..row_shape]`). Under a
+    /// paged layout the carried value is `[seqs, ..row_shape]`, gathered by `state_read` and written
+    /// back by [`Self::carry_blocked`] through `state_write`.
+    pub fn blocked_state(
+        &self,
+        b: &Builder,
+        name: &str,
+        dtype: DType,
+        row_shape: &[usize],
+        axis: u8,
+        ratio: std::num::NonZeroU32,
+    ) -> Result<BlockedState, TraceError> {
+        let state = self.pooled_state(
+            b,
+            name,
+            dtype,
+            row_shape,
+            StateRole::Blocked { axis, ratio },
+        )?;
+        Ok(BlockedState {
+            pool: state.pool,
+            current: state.current,
+        })
+    }
+
+    /// Carry `next` (`[rows, ..row_shape]`) as the new value of `state`'s sequence rows.
+    pub fn carry_blocked(
+        &self,
+        b: &Builder,
+        state: BlockedState,
+        next: Traced,
+    ) -> Result<(), TraceError> {
+        self.commit_pooled(b, state.pool, next)
+    }
+
+    /// The pooled per-sequence state `name` declared with `role`: [`Self::recurrent_state`],
+    /// [`Self::blocked_state`] and the hidden-state carry differ only in the role the value carries.
     fn pooled_state(
         &self,
         b: &Builder,

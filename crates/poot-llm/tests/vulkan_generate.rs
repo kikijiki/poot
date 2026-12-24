@@ -395,6 +395,155 @@ fn chunked_prefill_equals_the_whole_prompt_on_vulkan() {
     assert_eq!(greedy(&mut chunked, &PROMPT, 24), FIXTURE_GREEDY);
 }
 
+/// POOT-1794 SC-001: paged `qwen4exp` (`StateRole::Blocked` `index_blocks` + `StateRole::Recurrent`
+/// `index_tail` and `gdn`) on raw Vulkan matches single-row contiguous `Driver::generate`
+/// token-for-token across 2-row batched multi-chunk prefill, mixed prefill/decode, batched decode,
+/// and dirty sequence-slot reuse.
+#[test]
+fn paged_qwen4exp_matches_contiguous_on_vulkan() {
+    use poot_llm::driver::{
+        AdapterRef, Admission, EntrySuffix, PoolShape, PrefixOutcome, PrefixSkip, Release, RowWork,
+        SeqRequest, ServingShapes, StepRow, Warm,
+    };
+    use poot_models::model::FamilyKey;
+
+    let fixture = poot_models::test_support::family_fixtures::base(FamilyKey::new("qwen4exp"));
+    let mut config = fixture.config.clone();
+    config["eos_token_id"] = serde_json::json!(NO_EOS);
+    if let Some(text) = config.get_mut("text_config") {
+        text["eos_token_id"] = serde_json::json!(NO_EOS);
+    }
+    let dir = poot_test_util::unique_temp_path("poot_1794_qwen4exp_vulkan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    poot_quant::test_support::safetensors::write(&dir.join("model.safetensors"), &fixture.store);
+    fixture_tokenizer()
+        .save(dir.join("tokenizer.json"), false)
+        .unwrap();
+
+    let handle = load(&dir);
+    let Some(mut solo) = driver(DeviceBackend::Vulkan, BackendChoice::Vulkan, &handle, 4) else {
+        return;
+    };
+    let long_prompt: [u32; 13] = [3, 17, 40, 8, 25, 11, 2, 19, 31, 6, 14, 22, 9];
+    let short_prompt: [u32; 5] = [11, 4, 29, 8, 19];
+    let third_prompt: [u32; 3] = [25, 14, 6];
+    let max_new = 12usize;
+    let short_new = 3usize;
+
+    let want_long = greedy(&mut solo, &long_prompt, max_new);
+    let want_short = greedy(&mut solo, &short_prompt, short_new);
+    let want_third = greedy(&mut solo, &third_prompt, max_new);
+    let executor = solo.into_executor().unwrap();
+
+    let nz = |n| NonZeroUsize::new(n).unwrap();
+    let rows = [nz(1), nz(2)];
+    let heads = [EntrySuffix::GREEDY];
+    let mut paged = Driver::new(Arc::clone(&handle), executor, options(4, 64))
+        .unwrap()
+        .prepare(&ServingShapes {
+            layout: AdmittedKvLayout::Paged(PoolShape {
+                blocks: nz(8),
+                max_seqs: nz(2),
+            }),
+            rows: &rows,
+            heads: &heads,
+            warm: Warm::Admitted,
+            windows: &[],
+            adapters: &[],
+            chain: None,
+        })
+        .unwrap();
+
+    struct SlotLane {
+        seq: poot_llm::driver::SeqId,
+        prompt_len: usize,
+        prefilled: usize,
+        max_new: usize,
+        out: Vec<u32>,
+        sampler: Sampler,
+    }
+    impl SlotLane {
+        fn open(driver: &mut Driver<Serving>, prompt: &[u32], max_new: usize) -> Self {
+            let Admission::Opened { seq, reused } = driver
+                .open(SeqRequest::new(prompt, max_new, AdapterRef::Base))
+                .unwrap()
+            else {
+                panic!("pool has room");
+            };
+            assert_eq!(reused, 0);
+            Self {
+                seq,
+                prompt_len: prompt.len(),
+                prefilled: 0,
+                max_new,
+                out: Vec::new(),
+                sampler: Sampler::greedy(),
+            }
+        }
+        fn done(&self) -> bool {
+            self.out.len() >= self.max_new
+        }
+        fn work(&self) -> RowWork<'static> {
+            if self.prefilled < self.prompt_len {
+                RowWork::Prefill {
+                    upto: self.prompt_len,
+                }
+            } else {
+                RowWork::Decode { ahead: &[] }
+            }
+        }
+    }
+
+    let step_active = |driver: &mut Driver<Serving>, lanes: &mut [SlotLane], idx: &[usize]| {
+        let mut step_rows: Vec<StepRow<'_>> = lanes
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| idx.contains(i))
+            .map(|(_, l)| StepRow {
+                seq: l.seq,
+                work: l.work(),
+                sampler: &mut l.sampler,
+            })
+            .collect();
+        let results = driver.step(&mut step_rows).unwrap();
+        drop(step_rows);
+        for res in results {
+            let lane = lanes.iter_mut().find(|l| l.seq == res.seq).unwrap();
+            lane.prefilled += res.consumed;
+            let kept = (lane.max_new - lane.out.len()).min(res.tokens.len());
+            lane.out.extend_from_slice(&res.tokens[..kept]);
+            driver.commit(lane.seq, kept, &mut lane.sampler).unwrap();
+        }
+    };
+
+    let mut lanes = vec![
+        SlotLane::open(&mut paged, &long_prompt, max_new),
+        SlotLane::open(&mut paged, &short_prompt, short_new),
+    ];
+    while !lanes[1].done() {
+        step_active(&mut paged, &mut lanes, &[0, 1]);
+    }
+    assert_eq!(lanes[1].out, want_short);
+    assert_eq!(
+        paged.release(lanes[1].seq, Release::Finished).unwrap(),
+        PrefixOutcome::Skipped(PrefixSkip::RecurrentState)
+    );
+    assert!(!lanes[0].done() && lanes[0].prefilled > 0);
+
+    lanes[1] = SlotLane::open(&mut paged, &third_prompt, max_new);
+    while lanes.iter().any(|l| !l.done()) {
+        let idx: Vec<usize> = (0..2).filter(|&i| !lanes[i].done()).collect();
+        step_active(&mut paged, &mut lanes, &idx);
+    }
+    assert_eq!(lanes[0].out, want_long);
+    assert_eq!(lanes[1].out, want_third);
+    poot_test_util::lane_evidence::batched_decode(paged.stats().batched_decode_steps);
+    for lane in &lanes {
+        paged.release(lane.seq, Release::Finished).unwrap();
+    }
+}
+
 /// Qwen2.5-0.5B (bf16 safetensors) generates the 24 recorded greedy tokens at the whole prompt and in
 /// chunks of 5. Checkpoint-device row: needs `POOT_MODELS_DIR` with the model and at least 40Gi available.
 #[test]

@@ -8,11 +8,13 @@
 //! completed block key must be bitwise equal at every step of every plan.
 
 use crate::components::rope_table::RopeFlavor;
-use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, RedOp, Scalar, Slot, TraceLimits, Traced};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, Graph, RedOp, Scalar, Slot, TensorType, TraceLimits, Traced,
+};
 use poot_weights::{QsaRole, WeightId, WeightRole};
 
 use super::*;
-use crate::components::attention::{CacheDims, carried_cache};
+use crate::components::attention::{CacheDims, carried_cache, first_writes};
 use crate::components::norm::NormKind;
 use crate::components::standard::oracle::{Fx, random};
 use crate::model::{LogitRows, StepShape};
@@ -967,4 +969,162 @@ fn block_scores_plans_batched_tiled_without_serial_fallback() {
             );
         }
     }
+}
+
+/// POOT-1794: `qsa_select` under `KvLayout::Paged` with `rows = 2` over `seqs = 3` (non-identity
+/// `state_read = [2, 0]`, `state_write = [2, 0]`), sectioned MRoPE (`index_tail_pos`) and
+/// `RecurrentCarry` (`index_tail@pos`, `index_tail_pos@pos` on multi-token verify windows) produces
+/// identical selected block ids and updated per-sequence block keys as two independent single-row
+/// `KvLayout::Contiguous` runs.
+#[test]
+fn paged_qsa_with_sectioned_mrope_and_recurrent_carry_matches_contiguous() {
+    use crate::components::norm::NormParams;
+    use crate::components::rope::RopeParams;
+    use crate::components::standard::Step;
+    use crate::model::{KvLayout, RecurrentCarry};
+
+    let d = Dims {
+        heads: 2,
+        dim: 12,
+        width: 8,
+        rotary: 12,
+        ratio: 4,
+        budget: 8,
+    };
+    let fx = d.fixture();
+    let rope = RopeParams::new(d.rotary, 10_000.0, &RopeFlavor::Plain)
+        .unwrap()
+        .sectioned([2, 2, 2])
+        .unwrap();
+    let norm = NormParams::of(NormKind::RmsPlusOne, 1e-6).unwrap();
+    let p = QsaParams::new(d.heads, d.dim, d.budget, d.ratio, rope, norm).unwrap();
+    let w = QsaWeights::new(&fx.map(), 0, d.width, &p).unwrap();
+
+    const CAP: usize = 16;
+    const SEQS: usize = 3;
+    let carry = RecurrentCarry {
+        positions: std::num::NonZeroUsize::new(3).unwrap(),
+    };
+    let kv = KvLayout::Paged {
+        pool_slots: std::num::NonZeroUsize::new(32).unwrap(),
+        seqs: std::num::NonZeroUsize::new(SEQS).unwrap(),
+    };
+
+    let x_a = random(6 * d.width, 101);
+    let x_b = random(6 * d.width, 202);
+    // Axis-major 3-axis positions for 6 positions per sequence.
+    let mrope_seq = |bias: i32, from: usize, len: usize| -> Vec<i32> {
+        (0..3)
+            .flat_map(|axis| (from..from + len).map(move |pos| pos as i32 + bias * (axis + 1)))
+            .collect()
+    };
+
+    let trace_qsa = |rows: usize, tokens: usize, paged: bool| -> Graph {
+        let b = Builder::for_tests();
+        let mut shape = StepShape::new(
+            std::num::NonZeroUsize::new(rows).unwrap(),
+            std::num::NonZeroUsize::new(tokens).unwrap(),
+            std::num::NonZeroUsize::new(CAP).unwrap(),
+        )
+        .with_logits(LogitRows::All)
+        .with_recurrent(Some(carry));
+        if paged {
+            shape = shape.with_kv(kv);
+        }
+        let step = Step::new(&b, shape).unwrap().with_mrope(&b).unwrap();
+        let x = b
+            .constant("x", TensorType::f32(vec![rows, tokens, d.width]))
+            .unwrap();
+        let sel = qsa_select(&b, &step, 0, x, &w, &p).unwrap();
+        step.finish(b, sel.ids).unwrap()
+    };
+
+    let run_contig = |xs: &[f32], bias: i32| -> Vec<f32> {
+        let mut state: Vec<Vec<f32>> = Vec::new();
+        let mut ids_all = Vec::new();
+        let mut at = 0usize;
+        for len in [3usize, 3] {
+            let g = trace_qsa(1, len, false);
+            if state.is_empty() {
+                state = g
+                    .state()
+                    .map(|(si, _)| vec![0.0; g.aval(si).shape.iter().product()])
+                    .collect();
+            }
+            let tokens = vec![0i32; len];
+            let pos: Vec<i32> = (at..at + len).map(|p| p as i32).collect();
+            let mr = mrope_seq(bias, at, len);
+            let refs: Vec<&[f32]> = state.iter().map(Vec::as_slice).collect();
+            let (ids, next) = fx.eval(
+                &g,
+                &[("x", &xs[at * d.width..(at + len) * d.width])],
+                &[
+                    (Slot::Token, &tokens),
+                    (Slot::Pos, &pos),
+                    (Slot::MropePosition, &mr),
+                ],
+                &refs,
+            );
+            ids_all.extend(ids);
+            state = next;
+            at += len;
+        }
+        ids_all
+    };
+
+    let want_a = run_contig(&x_a, 1);
+    let want_b = run_contig(&x_b, 2);
+
+    let mut paged_state: Vec<Vec<f32>> = Vec::new();
+    let (mut got_a, mut got_b, mut at) = (Vec::new(), Vec::new(), 0usize);
+    for len in [3usize, 3] {
+        let g = trace_qsa(2, len, true);
+        if paged_state.is_empty() {
+            paged_state = g
+                .state()
+                .map(|(si, _)| vec![0.0; g.aval(si).shape.iter().product()])
+                .collect();
+        }
+        let tokens = vec![0i32; 2 * len];
+        let mut pos = Vec::with_capacity(2 * len);
+        pos.extend((at..at + len).map(|p| p as i32));
+        pos.extend((at..at + len).map(|p| p as i32));
+        // Axis-major `[3, 2 * len]`: for each axis, row 0's `len` positions then row 1's `len`.
+        let mr_a = mrope_seq(1, at, len);
+        let mr_b = mrope_seq(2, at, len);
+        let mut mr = Vec::with_capacity(3 * 2 * len);
+        for axis in 0..3 {
+            mr.extend_from_slice(&mr_a[axis * len..(axis + 1) * len]);
+            mr.extend_from_slice(&mr_b[axis * len..(axis + 1) * len]);
+        }
+        let mut x_cat = Vec::with_capacity(2 * len * d.width);
+        x_cat.extend_from_slice(&x_a[at * d.width..(at + len) * d.width]);
+        x_cat.extend_from_slice(&x_b[at * d.width..(at + len) * d.width]);
+        let state_read = [2i32, 0];
+        let state_write = [2i32, 0];
+        let kv_write = vec![-1i32; 2 * len];
+        let refs: Vec<&[f32]> = paged_state.iter().map(Vec::as_slice).collect();
+        let (ids, next) = fx.eval_named(
+            &g,
+            &[("x", &x_cat)],
+            &[
+                (Slot::Token, &tokens),
+                (Slot::Pos, &pos),
+                (Slot::MropePosition, &mr),
+            ],
+            &[
+                ("activation.state_read", state_read.as_slice()),
+                ("writemap.state_write", state_write.as_slice()),
+                ("writemap.write", kv_write.as_slice()),
+            ],
+            &refs,
+        );
+        let half = ids.len() / 2;
+        got_a.extend_from_slice(&ids[..half]);
+        got_b.extend_from_slice(&ids[half..]);
+        paged_state = next;
+        at += len;
+    }
+    assert_eq!(got_a, want_a, "paged sectioned-MRoPE QSA row 0 (slot 2)");
+    assert_eq!(got_b, want_b, "paged sectioned-MRoPE QSA row 1 (slot 0)");
 }

@@ -779,6 +779,7 @@ poot-graph-ir	poot-graph-ir	model-free	graph::tests::graph_edits_of_inputs_retur
 poot-graph-ir	poot-graph-ir	model-free	graph::tests::input_key_distinguishes_same_role_tagged_slots
 poot-graph-ir	poot-graph-ir	model-free	graph::tests::input_key_is_structured_not_debug_formatted_and_not_by_value_id
 poot-graph-ir	poot-graph-ir	model-free	graph::tests::result_tables_precede_unrelated_equation_errors
+poot-graph-ir	poot-graph-ir	model-free	graph::tests::state_role_blocked_policy_pools_by_sequence_and_marks_seq_tokens_with_stale_hidden
 poot-graph-ir	poot-graph-ir	model-free	graph::tests::validate_accepts_a_well_formed_graph
 poot-graph-ir	poot-graph-ir	model-free	graph::tests::validate_accepts_named_same_kind_slots_and_valid_state_topologies
 poot-graph-ir	poot-graph-ir	model-free	graph::tests::validate_holds_a_matmul_to_the_inferred_dtype
@@ -2665,6 +2666,9 @@ poot-llm	poot-llm	device	driver::device_tests::paged_embeds_prompts_neither_reus
 poot-llm	poot-llm	device	driver::device_tests::paged_four_rows_equal_the_recorded_literals_ptx
 poot-llm	poot-llm	device	driver::device_tests::paged_four_rows_equal_the_recorded_literals_rocm
 poot-llm	poot-llm	device	driver::device_tests::paged_four_rows_equal_the_recorded_literals_wgpu
+poot-llm	poot-llm	device	driver::device_tests::paged_qwen4exp_matches_contiguous_ptx
+poot-llm	poot-llm	device	driver::device_tests::paged_qwen4exp_matches_contiguous_rocm
+poot-llm	poot-llm	device	driver::device_tests::paged_qwen4exp_matches_contiguous_wgpu
 poot-llm	poot-llm	device	driver::device_tests::penalties_match_the_host_sampler_ptx
 poot-llm	poot-llm	device	driver::device_tests::penalties_match_the_host_sampler_rocm
 poot-llm	poot-llm	device	driver::device_tests::penalties_match_the_host_sampler_vulkan
@@ -3244,6 +3248,7 @@ poot-llm	poot-llm	model-free	driver::tests::serving_tests::adapter_generations_h
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::an_adapter_naming_one_projection_twice_is_a_typed_refusal
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::an_encode_row_with_an_empty_per_row_tensor_is_refused
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::an_overflowing_max_new_is_a_capacity_refusal
+poot-llm	poot-llm	model-free	driver::tests::serving_tests::blocked_only_state_skips_prefix_cache_groups_widths_and_aligns_resume
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::chained_decode_advances_mrope_request_inputs_across_steps
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::driver_caps_reports_prepared_chain_depth_and_rejects_excess_length_before_compiling
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::embedding_rows_under_a_draft_model_are_admitted_but_not_speculated
@@ -3589,6 +3594,7 @@ poot-llm	poot-llm::vulkan_cross_backend	device	the_same_gpu_plans_the_same_atten
 poot-llm	poot-llm::vulkan_generate	device	chunked_prefill_equals_the_whole_prompt_on_vulkan
 poot-llm	poot-llm::vulkan_generate	device	open_split_bounds_two_apis_on_one_igpu_to_one_shared_pool
 poot-llm	poot-llm::vulkan_generate	device	open_split_places_the_named_devices_at_their_ranks
+poot-llm	poot-llm::vulkan_generate	device	paged_qwen4exp_matches_contiguous_on_vulkan
 poot-llm	poot-llm::vulkan_generate	device	tiny_fixture_greedy_decode_equals_wgpu_on_vulkan
 poot-llm	poot-llm::vulkan_parity_models	device	decode_over_multi_head_and_multi_query_layouts_matches_the_oracle_on_vulkan
 poot-llm	poot-llm::vulkan_parity_models	device	parity_table_matches_the_oracle_on_vulkan
@@ -4116,6 +4122,7 @@ poot-models	poot-models	model-free	architectures::qwen4exp::gated_residual::test
 poot-models	poot-models	model-free	architectures::qwen4exp::qsa::tests::a_step_ending_at_the_capacity_keeps_every_block_in_place
 poot-models	poot-models	model-free	architectures::qwen4exp::qsa::tests::block_scores_matches_unreshaped_oracle_bit_for_bit
 poot-models	poot-models	model-free	architectures::qwen4exp::qsa::tests::block_scores_plans_batched_tiled_without_serial_fallback
+poot-models	poot-models	model-free	architectures::qwen4exp::qsa::tests::paged_qsa_with_sectioned_mrope_and_recurrent_carry_matches_contiguous
 poot-models	poot-models	model-free	architectures::qwen4exp::qsa::tests::rows_at_different_positions_keep_their_own_blocks
 poot-models	poot-models	model-free	architectures::qwen4exp::qsa::tests::the_cache_selects_exactly_what_a_full_repool_selects
 poot-models	poot-models	model-free	architectures::qwen4exp::qsa::tests::the_op_selects_what_the_legacy_rank_chain_selected
@@ -4124,7 +4131,7 @@ poot-models	poot-models	model-free	architectures::qwen4exp::tests::a_finetune_li
 poot-models	poot-models	model-free	architectures::qwen4exp::tests::a_full_attention_only_config_traces_and_matches_the_reference
 poot-models	poot-models	model-free	architectures::qwen4exp::tests::a_hosted_ple_program_equals_the_unhosted_graph_over_chunked_prefill_and_decode
 poot-models	poot-models	model-free	architectures::qwen4exp::tests::a_missing_tensor_is_named_before_any_trace
-poot-models	poot-models	model-free	architectures::qwen4exp::tests::a_paged_step_is_a_typed_indexer_refusal
+poot-models	poot-models	model-free	architectures::qwen4exp::tests::a_paged_step_matches_contiguous_across_batches_chunks_and_slot_reuse
 poot-models	poot-models	model-free	architectures::qwen4exp::tests::a_shape_off_the_granule_is_a_typed_refusal
 poot-models	poot-models	model-free	architectures::qwen4exp::tests::an_out_of_vocabulary_token_is_a_typed_validation_fault
 poot-models	poot-models	model-free	architectures::qwen4exp::tests::bf16_experts_match_the_independent_reference
@@ -5781,6 +5788,7 @@ poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::an_exact_pe
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::an_under_budget_device_is_refused_before_serving_naming_that_device
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::an_unknown_budget_refuses_every_candidate
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::each_entry_is_planned_once_per_startup
+poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::engine_plan_aligns_paged_max_seq_and_domain_to_blocked_state_granule
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::engine_plan_with_decode_chain_prepares_tied_model_and_refuses_host_fed_encoder_and_group
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weights
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::exported_metrics::a_server_with_no_kv_pool_still_exports_the_kv_series_at_zero
@@ -6076,9 +6084,6 @@ poot-serve	poot-serve::bounded_drain_production	device	bounded_drain_production_
 poot-serve	poot-serve::served_groups	device	a_model_without_an_mtp_layer_refuses_draft_mtp_startup_ptx
 poot-serve	poot-serve::served_groups	device	a_model_without_an_mtp_layer_refuses_draft_mtp_startup_rocm
 poot-serve	poot-serve::served_groups	device	a_model_without_an_mtp_layer_refuses_draft_mtp_startup_wgpu
-poot-serve	poot-serve::served_groups	device	a_paged_pool_refuses_the_qwen4exp_indexer_startup_ptx
-poot-serve	poot-serve::served_groups	device	a_paged_pool_refuses_the_qwen4exp_indexer_startup_rocm
-poot-serve	poot-serve::served_groups	device	a_paged_pool_refuses_the_qwen4exp_indexer_startup_wgpu
 poot-serve	poot-serve::served_groups	device	draft_with_a_larger_vocabulary_refuses_startup_ptx
 poot-serve	poot-serve::served_groups	device	draft_with_a_larger_vocabulary_refuses_startup_rocm
 poot-serve	poot-serve::served_groups	device	draft_with_a_larger_vocabulary_refuses_startup_wgpu
@@ -6173,6 +6178,10 @@ poot-serve	poot-serve::served_groups	device	served_qwen3moe_wgpu
 poot-serve	poot-serve::served_groups	device	served_qwen3next_ptx
 poot-serve	poot-serve::served_groups	device	served_qwen3next_rocm
 poot-serve	poot-serve::served_groups	device	served_qwen3next_wgpu
+poot-serve	poot-serve::served_groups	device	served_qwen4exp_ptx
+poot-serve	poot-serve::served_groups	device	served_qwen4exp_rocm
+poot-serve	poot-serve::served_groups	device	served_qwen4exp_vulkan
+poot-serve	poot-serve::served_groups	device	served_qwen4exp_wgpu
 poot-serve	poot-serve::served_groups	device	served_qwen_vl_caption_ptx
 poot-serve	poot-serve::served_groups	device	served_qwen_vl_caption_rocm
 poot-serve	poot-serve::served_groups	device	served_qwen_vl_caption_wgpu

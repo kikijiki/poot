@@ -1118,6 +1118,32 @@ fn validate_rejects_blocked_axis_out_of_range_for_rank() {
 }
 
 #[test]
+fn state_role_blocked_policy_pools_by_sequence_and_marks_seq_tokens_with_stale_hidden() {
+    let blocked = StateRole::Blocked {
+        axis: 2,
+        ratio: NonZeroU32::new(32).unwrap(),
+    }
+    .policy();
+    assert_eq!(
+        blocked,
+        crate::StatePolicy {
+            rows: crate::StateRows::PoolSeqs,
+            rollback: false,
+            handoff: false,
+            stale_hidden: true,
+            host_written: false,
+            seq_tokens: true,
+        }
+    );
+    assert!(!StateRole::Positional { axis: 0 }.policy().seq_tokens);
+    assert!(!StateRole::Positional { axis: 2 }.policy().seq_tokens);
+    assert!(StateRole::Recurrent.policy().seq_tokens);
+    assert!(!StateRole::Handoff.policy().seq_tokens);
+    assert!(!StateRole::Sampler.policy().seq_tokens);
+    assert!(!StateRole::BlockTable.policy().seq_tokens);
+}
+
+#[test]
 fn validate_rejects_out_of_range_eqn_output_without_panicking() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();

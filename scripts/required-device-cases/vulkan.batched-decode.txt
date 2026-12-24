@@ -3,4 +3,4 @@
 # decoding two or more rows and reports it (poot_test_util::lane_evidence); scripts/check-required-cases.py fails
 # the lane on a listed case that reports nothing and on a required case that reports and is not listed. Every row
 # is also in vulkan.txt. Hand-maintained, in canonical (LC_ALL=C) order.
-# This lane requires no such case yet.
+poot-llm::vulkan_generate	paged_qwen4exp_matches_contiguous_on_vulkan

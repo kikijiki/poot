@@ -1047,39 +1047,263 @@ fn a_shape_off_the_granule_is_a_typed_refusal() {
     );
 }
 
-/// SC-1143-5: a paged-KV step is a typed refusal naming the block-pooled state, and builds no graph: the
-/// block-key cache is per row and its paging granule is POOT-1148's. Mutation: drop the paged check
-/// from `<dyn Model>::trace`; the paged shape traces and the refusal assertion goes red.
+/// POOT-1794 SC-001: paged `qwen4exp` steps pool `kv.l{layer}.index_blocks` by sequence slot
+/// (`[seqs, 1, capacity / ratio, dim]`, `StateRole::Blocked` with `StateRows::PoolSeqs`), match
+/// single-row `KvLayout::Contiguous` execution bit-for-bit across multi-row batches (`rows = 3`
+/// with one masked row `-1`), multi-chunk prefill, decode, and dirty sequence-slot reuse without
+/// zeroing `index_blocks` (`stale_hidden: true`), and refuse unaligned paged capacities with
+/// `ShapeReason::Granule`.
 #[test]
-fn a_paged_step_is_a_typed_indexer_refusal() {
-    use crate::model::{ShapeReason, TraceError};
+fn a_paged_step_matches_contiguous_across_batches_chunks_and_slot_reuse() {
+    use crate::components::standard::oracle::eval_named;
+    use crate::model::{KV_BLOCK, ShapeReason, TraceError};
+    use poot_graph_ir::{Slot, StateRole};
 
-    let model = built(&fixture());
-    let shape = StepShape::new(
+    let fixture = fixture();
+    let model = built(&fixture);
+    let vocab = fixture.config["text_config"]["vocab_size"]
+        .as_u64()
+        .unwrap() as usize;
+    let limits = poot_graph_ir::TraceLimits::for_tests();
+
+    // Unaligned capacity (15 is off QSA ratio = 2) is refused at `<dyn Model>::trace` before
+    // `Step::new`'s KV_BLOCK check runs.
+    let bad_shape = StepShape::new(
         NonZeroUsize::MIN,
         NonZeroUsize::new(2).unwrap(),
-        NonZeroUsize::new(8).unwrap(),
+        NonZeroUsize::new(15).unwrap(),
     )
     .with_kv(KvLayout::Paged {
-        pool_slots: NonZeroUsize::new(16).unwrap(),
-        seqs: NonZeroUsize::MIN,
-    })
-    .with_logits(LogitRows::All);
+        pool_slots: NonZeroUsize::new(32).unwrap(),
+        seqs: NonZeroUsize::new(3).unwrap(),
+    });
     let refusal = model
-        .trace(
-            &StepSpec::step(shape),
-            poot_graph_ir::TraceLimits::for_tests(),
-        )
-        .expect_err("a paged step is refused");
+        .trace(&StepSpec::step(bad_shape), limits)
+        .expect_err("unaligned paged capacity must be refused");
     assert!(
         matches!(
             refusal,
             TraceError::ShapeUnsupported {
-                reason: ShapeReason::PagedBlockedState,
+                reason: ShapeReason::Granule { granule: 2 },
                 ..
             }
         ),
         "{refusal:?}"
+    );
+
+    // Paged setup: capacity = 16 (1 logical KV block per sequence, 8 QSA blocks of ratio = 2),
+    // pool_slots = 48 (3 physical KV blocks: block 2 for slot 2, block 0 unused, block 1 for slot 0),
+    // seqs = 3.
+    const PAGED_CAP: usize = 16;
+    const POOL_BLOCKS: usize = 3;
+    const POOL_SLOTS: usize = POOL_BLOCKS * KV_BLOCK.get();
+    const SEQS: usize = 3;
+    let kv = KvLayout::Paged {
+        pool_slots: NonZeroUsize::new(POOL_SLOTS).unwrap(),
+        seqs: NonZeroUsize::new(SEQS).unwrap(),
+    };
+
+    let probe = model
+        .trace(
+            &StepSpec::step(
+                StepShape::new(
+                    NonZeroUsize::new(2).unwrap(),
+                    NonZeroUsize::new(2).unwrap(),
+                    NonZeroUsize::new(PAGED_CAP).unwrap(),
+                )
+                .with_kv(kv),
+            ),
+            limits,
+        )
+        .expect("aligned paged qwen4exp traces");
+    let blocked_pair = probe
+        .state_pairs()
+        .find(|pair| probe.meta(pair.input).name().as_deref() == Some("kv.l2.index_blocks"))
+        .expect("kv.l2.index_blocks is carried");
+    assert_eq!(
+        blocked_pair.role,
+        StateRole::Blocked {
+            axis: 2,
+            ratio: std::num::NonZeroU32::new(2).unwrap(),
+        }
+    );
+    assert_eq!(
+        probe.aval(blocked_pair.input).shape[0],
+        SEQS,
+        "paged Blocked state leads with `seqs`, not `step.rows`"
+    );
+
+    // Initialize pooled state buffers once; slot 0 maps logical block 0 -> physical block 1,
+    // slot 1 -> physical block 0, slot 2 -> physical block 2 (non-contiguous, reversed order).
+    let block_map: [usize; SEQS] = [1, 0, 2];
+    let mut state: Vec<Vec<f32>> = probe
+        .state()
+        .map(|(si, _)| {
+            let meta = probe.meta(si);
+            let len: usize = meta.aval.shape.iter().product();
+            if meta.name().as_deref() == Some("kv.table") {
+                block_map.iter().map(|&b| b as f32).collect()
+            } else {
+                vec![0.0; len]
+            }
+        })
+        .collect();
+
+    let seq_a: [i32; 8] = [3, 17, 47, 5, 22, 9, 31, 12]; // lives in sequence slot 2 (phys block 2)
+    let seq_b: [i32; 8] = [11, 4, 29, 8, 19, 41, 2, 36]; // lives in sequence slot 0 (phys block 1)
+
+    // Reference contiguous single-row runs at capacity = 16 over the same chunk plan [3, 3, 1, 1].
+    let contig_run = |prompt: &[i32; 8]| -> Vec<f32> {
+        let (mut logits, mut st, mut at) = (Vec::new(), Vec::new(), 0);
+        for len in [3usize, 3, 1, 1] {
+            let (out, next) = run_step(
+                model.as_ref(),
+                &fixture.store,
+                PAGED_CAP,
+                &prompt[at..at + len],
+                at as i32,
+                &st,
+            );
+            logits.extend(out);
+            st = next;
+            at += len;
+        }
+        logits
+    };
+    let want_a = contig_run(&seq_a);
+    let want_b = contig_run(&seq_b);
+
+    // Run both sequences concurrently in a 3-row paged step (row 0 -> slot 2 / seq_a,
+    // row 1 -> slot 0 / seq_b, row 2 -> masked padding reading slot 2 with write = -1 so a missing
+    // write-map guard would corrupt slot 2!).
+    let (mut got_a, mut got_b, mut at) = (Vec::new(), Vec::new(), 0usize);
+    for len in [3usize, 3, 1, 1] {
+        let rows = 3usize;
+        let g = model
+            .trace(
+                &StepSpec::step(
+                    StepShape::new(
+                        NonZeroUsize::new(rows).unwrap(),
+                        NonZeroUsize::new(len).unwrap(),
+                        NonZeroUsize::new(PAGED_CAP).unwrap(),
+                    )
+                    .with_kv(kv)
+                    .with_logits(LogitRows::All),
+                ),
+                limits,
+            )
+            .unwrap();
+        let mut tokens = Vec::with_capacity(rows * len);
+        tokens.extend_from_slice(&seq_a[at..at + len]);
+        tokens.extend_from_slice(&seq_b[at..at + len]);
+        tokens.extend(std::iter::repeat_n(7i32, len)); // masked row dummy tokens
+        let mut pos = Vec::with_capacity(rows * len);
+        pos.extend((at..at + len).map(|p| p as i32));
+        pos.extend((at..at + len).map(|p| p as i32));
+        pos.extend(std::iter::repeat_n(0i32, len));
+        let state_read = [2i32, 0, 2];
+        let state_write = [2i32, 0, -1];
+        let mut kv_write = Vec::with_capacity(rows * len);
+        kv_write.extend((at..at + len).map(|p| (block_map[2] * KV_BLOCK.get() + p) as i32));
+        kv_write.extend((at..at + len).map(|p| (block_map[0] * KV_BLOCK.get() + p) as i32));
+        kv_write.extend(std::iter::repeat_n(-1i32, len));
+        let refs: Vec<&[f32]> = state.iter().map(Vec::as_slice).collect();
+        let (out, next) = eval_named(
+            &g,
+            &fixture.store,
+            model.weights(),
+            &[],
+            &[(Slot::Token, &tokens), (Slot::Pos, &pos)],
+            &[
+                ("activation.state_read", &state_read),
+                ("writemap.state_write", &state_write),
+                ("writemap.write", &kv_write),
+            ],
+            &refs,
+        );
+        got_a.extend_from_slice(&out[..len * vocab]);
+        got_b.extend_from_slice(&out[len * vocab..2 * len * vocab]);
+        state = next;
+        at += len;
+    }
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&got_a), bits(&want_a), "paged row 0 (slot 2) parity");
+    assert_eq!(bits(&got_b), bits(&want_b), "paged row 1 (slot 0) parity");
+
+    // Slot eviction & reuse: reset ONLY `!stale_hidden` states on slot 2 (leaving `index_blocks`
+    // and `kv.pool` dirty with seq_a's 8-token run!) and run a shorter 5-token sequence `seq_c` in
+    // slot 2 across chunks [2, 3]. `stale_hidden: true` must hide stale blocks 2..8 while blocks
+    // 0..2 are overwritten cleanly.
+    for ((si, _), buf) in probe.state().zip(&mut state) {
+        let role = probe.state_role(si).unwrap();
+        if !role.policy().stale_hidden {
+            let row_len = buf.len() / SEQS;
+            buf[2 * row_len..3 * row_len].fill(0.0);
+        }
+    }
+    let seq_c: [i32; 5] = [25, 14, 6, 33, 18];
+    let want_c = {
+        let (o0, s0) = run_step(
+            model.as_ref(),
+            &fixture.store,
+            PAGED_CAP,
+            &seq_c[..2],
+            0,
+            &[],
+        );
+        let (o1, _) = run_step(
+            model.as_ref(),
+            &fixture.store,
+            PAGED_CAP,
+            &seq_c[2..],
+            2,
+            &s0,
+        );
+        [o0, o1].concat()
+    };
+    let mut got_c = Vec::new();
+    let mut at_c = 0usize;
+    for len in [2usize, 3] {
+        let g = model
+            .trace(
+                &StepSpec::step(
+                    StepShape::new(
+                        NonZeroUsize::MIN,
+                        NonZeroUsize::new(len).unwrap(),
+                        NonZeroUsize::new(PAGED_CAP).unwrap(),
+                    )
+                    .with_kv(kv)
+                    .with_logits(LogitRows::All),
+                ),
+                limits,
+            )
+            .unwrap();
+        let pos: Vec<i32> = (at_c..at_c + len).map(|p| p as i32).collect();
+        let kv_write: Vec<i32> = (at_c..at_c + len)
+            .map(|p| (block_map[2] * KV_BLOCK.get() + p) as i32)
+            .collect();
+        let refs: Vec<&[f32]> = state.iter().map(Vec::as_slice).collect();
+        let (out, next) = eval_named(
+            &g,
+            &fixture.store,
+            model.weights(),
+            &[],
+            &[(Slot::Token, &seq_c[at_c..at_c + len]), (Slot::Pos, &pos)],
+            &[
+                ("activation.state_read", &[2i32]),
+                ("writemap.state_write", &[2i32]),
+                ("writemap.write", &kv_write),
+            ],
+            &refs,
+        );
+        got_c.extend_from_slice(&out);
+        state = next;
+        at_c += len;
+    }
+    assert_eq!(
+        bits(&got_c),
+        bits(&want_c),
+        "paged slot 2 reuse without zeroing index_blocks"
     );
 }
 

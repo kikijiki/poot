@@ -438,7 +438,7 @@ impl AttentionWeights {
 type CacheWrite = ((Traced, Traced), Traced);
 
 /// Each row's first position as the scalar index of its cache write, `[]` I32.
-fn first_positions(b: &Builder, step: &Step) -> Result<Vec<Traced>, TraceError> {
+pub(crate) fn first_positions(b: &Builder, step: &Step) -> Result<Vec<Traced>, TraceError> {
     let rows = step.shape().rows.get();
     (0..rows)
         .map(|row| {

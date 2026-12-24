@@ -460,6 +460,7 @@ impl Driver<Serving> {
         self.compose(features)?;
         self.check_inputs(&inputs, prompt.len(), adapter)?;
         let residency = self.ledger.residency;
+        let seq_tokens = self.ledger.seq_tokens;
         let serving = &mut self.state;
         let Some(&slot) = serving.free_slots.last() else {
             return Ok(Admission::NoRoom { needed_blocks: 0 });
@@ -469,9 +470,10 @@ impl Driver<Serving> {
         let reused = match &mut serving.kv {
             KvStore::Contiguous => 0,
             KvStore::Paged { cache, .. } => {
-                // Request inputs change what the same tokens mean: such a prompt reuses no cached prefix.
+                // Request inputs change what the same tokens mean, and per-sequence token states
+                // (`Recurrent`, `Blocked`) live outside the KV block pool: neither reuses cached blocks.
                 let admit = |cache: &mut PagedKvCache| {
-                    if !inputs.is_empty() {
+                    if !inputs.is_empty() || seq_tokens {
                         cache
                             .admit_unshared(slot, prompt.len(), max_new)
                             .map(|()| 0)
@@ -643,6 +645,7 @@ impl Driver<Serving> {
                 .with_if(carries_inputs, Feature::RequestInputs),
         )?;
         let residency = self.ledger.residency;
+        let seq_tokens = self.ledger.seq_tokens;
         let serving = &mut self.state;
         let state = serving
             .seqs
@@ -668,6 +671,9 @@ impl Driver<Serving> {
         }
         if residency == StateResidency::Recurrent && (reused != resident || state.state_ahead) {
             reused = 0;
+        } else if seq_tokens && reused != resident {
+            let granule = self.handle.capacity_granule().get();
+            reused = reused / granule * granule;
         }
         let slot = state.slot;
         if reused == 0 {
@@ -1608,6 +1614,7 @@ impl Driver<Serving> {
     /// the block, and a shared block cannot be rewritten).
     pub fn release(&mut self, seq: SeqId, mode: Release) -> Result<PrefixOutcome, DriverError> {
         let residency = self.ledger.residency;
+        let seq_tokens = self.ledger.seq_tokens;
         let mtp = matches!(self.speculation.policy, DraftPolicy::Mtp { .. });
         let serving = &mut self.state;
         let state = serving
@@ -1620,6 +1627,9 @@ impl Driver<Serving> {
                 if residency == StateResidency::Recurrent {
                     cache.reset(state.slot);
                     PrefixOutcome::Skipped(PrefixSkip::RecurrentState)
+                } else if seq_tokens {
+                    cache.reset(state.slot);
+                    PrefixOutcome::Skipped(PrefixSkip::BlockedState)
                 } else if mtp {
                     cache.reset(state.slot);
                     PrefixOutcome::Skipped(PrefixSkip::MtpState)

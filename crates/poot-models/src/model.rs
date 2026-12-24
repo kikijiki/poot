@@ -108,9 +108,9 @@ pub enum KvLayout {
     /// where a sequence's blocks changed; the step names each row's sequence by its `state_read` index) and
     /// writes through a per-step map (`Slot::WriteMap` `"write"`: the step's flat token index to its pool slot
     /// or -1, `[rows * tokens]`), so a row's blocks may sit anywhere in the pool and a token whose write
-    /// map entry is -1 (a padding token) leaves the pool untouched. Recurrent state is pooled the same way:
-    /// one row per sequence the pool serves (`seqs`), which a step's rows address through the
-    /// `state_read` and `state_write` index inputs (`Step::recurrent`).
+    /// map entry is -1 (a padding token) leaves the pool untouched. Recurrent and block-indexed
+    /// per-sequence state is pooled the same way: one row per sequence the pool serves (`seqs`), which
+    /// a step's rows address through the `state_read` and `state_write` index inputs.
     Paged {
         /// Slots in each layer's KV pool.
         pool_slots: NonZeroUsize,
@@ -463,19 +463,18 @@ impl dyn Model + '_ {
         }
         limits.admit_tokens(step.shape.tokens)?;
         check_shape(family, step.shape, self.config().max_positions)?;
-        // A paged layout pools positional state; a block-pooled state has no paging granule to pool by
-        // (the paged-KV owner's to define), so a program that carries one refuses a paged step.
-        if matches!(step.shape.kv, KvLayout::Paged { .. })
-            && program
-                .states()
-                .iter()
-                .any(|state| matches!(state.role(), StateRole::Blocked { .. }))
-        {
-            return Err(TraceError::ShapeUnsupported {
-                family,
-                shape: step.shape,
-                reason: ShapeReason::PagedBlockedState,
-            });
+        // Every block-indexed state holds `capacity / ratio` whole blocks along its block axis.
+        for state in program.states() {
+            if let StateRole::Blocked { ratio, .. } = state.role() {
+                let granule = ratio.get() as usize;
+                if !step.shape.capacity.get().is_multiple_of(granule) {
+                    return Err(TraceError::ShapeUnsupported {
+                        family,
+                        shape: step.shape,
+                        reason: ShapeReason::Granule { granule },
+                    });
+                }
+            }
         }
         // A draft program reads the hidden-state carry, so the step must name it.
         if step.program == ProgramId::DRAFT && step.shape.hidden.is_none() {
@@ -593,9 +592,9 @@ pub enum ShapeReason {
         granule: usize,
     },
     /// A carried state value whose leading axis is not its row axis: its leading axis has `leading`
-    /// entries where it should have `rows` (the step's rows, or under a paged layout a recurrent
-    /// state's one row per sequence the pool serves). A paged KV pool is the one exception, and only as
-    /// the pooled `Positional` cache on axis 0.
+    /// entries where it should have `rows` (the step's rows, or under a paged layout a recurrent or
+    /// block-indexed state's one row per sequence the pool serves). A paged KV pool is the one
+    /// exception, and only as the pooled `Positional` cache on axis 0.
     StateRowAxis {
         /// The leading axis the value has.
         leading: usize,
@@ -658,11 +657,6 @@ pub enum ShapeReason {
     RecurrentCarryUnrequested,
     /// A draft step whose shape names no hidden-state carry: there is nothing for the layer to read.
     DraftWithoutCarry,
-    /// A paged-KV step of a program that carries a block-pooled state (a per-row cache of whole blocks,
-    /// [`StateRole::Blocked`]). The state's paging granule (a page must hold whole blocks) belongs to
-    /// the paged-KV owner, POOT-1148; until it decides, such a program refuses a paged layout rather
-    /// than invent one.
-    PagedBlockedState,
 }
 
 /// A model could not be built from its config and weights.

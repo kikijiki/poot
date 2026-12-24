@@ -541,23 +541,55 @@ impl Candidate {
     }
 }
 
-/// The declared search domain, preferred first: positions halve down to the floor at the requested
-/// rows, then the rows halve and positions start over. Every candidate is checked on its own, so the
-/// order is a preference and not a monotonicity claim.
-fn domain(rows: NonZeroUsize, max_seq: NonZeroUsize) -> Vec<Candidate> {
+/// Align `asked` to `granule` within `max_positions`: rounds `asked` up to the next multiple of
+/// `granule`, clamped to the largest multiple of `granule` within `max_positions`. When
+/// `max_positions < granule` (a checkpoint that holds not even one paged granule), returns
+/// `asked.min(max_positions)` so planning reports the model's typed trace refusal.
+fn align_paged_max_seq(
+    asked: NonZeroUsize,
+    max_positions: usize,
+    granule: NonZeroUsize,
+) -> NonZeroUsize {
+    let g = granule.get();
+    let ceiling = max_positions / g * g;
+    if ceiling == 0 {
+        return NonZeroUsize::new(asked.get().min(max_positions)).expect("a model has positions");
+    }
+    let clamped = asked.get().min(ceiling);
+    let aligned = clamped.next_multiple_of(g).min(ceiling);
+    NonZeroUsize::new(aligned).expect("ceiling is at least one granule")
+}
+
+/// The declared search domain, preferred first: positions halve down to the floor (aligned to
+/// `granule` whenever `max_seq` is) at the requested rows, then the rows halve and positions start
+/// over. Every candidate is checked on its own, so the order is a preference and not a monotonicity
+/// claim.
+fn domain(rows: NonZeroUsize, max_seq: NonZeroUsize, granule: NonZeroUsize) -> Vec<Candidate> {
+    let g = granule.get();
+    let top = max_seq.get();
+    let aligned = top >= g && top.is_multiple_of(g);
+    let floor = if aligned {
+        MIN_MAX_SEQ.next_multiple_of(g).min(top)
+    } else {
+        MIN_MAX_SEQ.min(top)
+    };
     let mut candidates = Vec::new();
     let mut r = rows.get();
     loop {
-        let mut s = max_seq.get();
+        let mut s = top;
         loop {
             candidates.push(Candidate {
                 rows: NonZeroUsize::new(r).expect("nonzero"),
                 max_seq: NonZeroUsize::new(s).expect("nonzero"),
             });
-            if s <= MIN_MAX_SEQ {
+            if s <= floor {
                 break;
             }
-            s = (s / 2).max(MIN_MAX_SEQ);
+            s = if aligned {
+                ((s / 2) / g * g).max(floor)
+            } else {
+                (s / 2).max(floor)
+            };
         }
         if r == 1 {
             return candidates;
@@ -750,8 +782,16 @@ impl EnginePlan {
         health: &EngineHealth,
     ) -> Result<Started, StartupError> {
         let config = handle.config();
-        let max_seq = NonZeroUsize::new(args.max_seq.get().min(config.max_positions))
-            .expect("a model has positions");
+        let max_seq = if handle.schema().step().is_some() {
+            align_paged_max_seq(
+                args.max_seq,
+                config.max_positions,
+                handle.paged_capacity_granule(),
+            )
+        } else {
+            NonZeroUsize::new(args.max_seq.get().min(config.max_positions))
+                .expect("a model has positions")
+        };
         let workload = Workload::of(handle.schema(), args.rows, max_seq);
         if matches!(workload, Workload::Encode { .. }) && args.chain.is_some() {
             return Err(StartupError::ChainOnEncoder);
@@ -889,8 +929,12 @@ fn fit_and_prepare(
     // The programs of the candidate planned last: the search stops at the first candidate that fits, so the
     // chosen one is the last it planned, and each earlier candidate's are dropped as the next is planned.
     let mut compiled: Option<(Candidate, PlannedPrograms)> = None;
+    let domain_granule = match workload {
+        Workload::Generate { .. } => handle.paged_capacity_granule(),
+        Workload::Encode { .. } => NonZeroUsize::MIN,
+    };
     let fit = poot_llm::driver::capacity::fit(
-        &domain(workload.rows(), workload.max_seq()),
+        &domain(workload.rows(), workload.max_seq(), domain_granule),
         |candidate| {
             let rows = [candidate.rows];
             let carried = carried_inputs(args, handle);
