@@ -1,5 +1,5 @@
 //! Pure-Rust serving benchmark runner:
-//! 1. `run_serve_cell_cli` (`poot-orchestrator serve-cell`): executes a single serving cell and prints
+//! 1. `run_serve_cell_stdout` (`poot-orchestrator serve-cell`): executes a single serving cell and prints
 //!    one JSON result line on stdout (used when `benchmarks/runners.toml` routes `serve_cmd` here).
 //! 2. `run_native_serve_sweep` (`poot-orchestrator local` and on-pod `poot-orchestrator bench-worker`):
 //!    executes multi-cell, multi-repeat persistent-server sweeps (`real-usage-serve` and `serve-throughput`)

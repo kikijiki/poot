@@ -1,4 +1,4 @@
-//! Structured sibling dispatch and weight-load staging helpers for [`super::sibling_tiled_body`].
+//! Structured sibling dispatch and weight-load staging helpers for [`super::sibling_tiled_contraction`].
 
 use std::collections::HashSet;
 

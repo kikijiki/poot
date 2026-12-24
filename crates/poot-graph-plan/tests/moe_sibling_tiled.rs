@@ -850,7 +850,8 @@ fn moe_grouped_sibling_tiled_near_misses_and_k_loop_depth_guard() {
     //    `declare_precision = false` on 40-CU Strix Halo ROCm & Vulkan):
     //    - At `T = 16` (`M = 128`), `block = 16` declines `Combined` to preserve `depth = 64`.
     //    - At `T = 1024` (`M = 8192`), `block = 32` fuses into 1 `Combined` `SiblingContraction`
-    //      (`fragment_tiled2x2x1x1r4d64`) reading unbroadcast `F16 [1024, 2048]` and writing `F16 [8192, 512]`.
+    //      (`Schedule::FragmentTiled`, `2x2` microtile, `depth = 64`) reading unbroadcast `F16 [1024, 2048]`
+    //      and writing `F16 [8192, 512]`.
     let g_short = build_routed_moe_block(WeightFormat::Q6_K, 16, 8, 256, 512, 2048, false, false);
     let prog_short = compile_with(
         &g_short,
