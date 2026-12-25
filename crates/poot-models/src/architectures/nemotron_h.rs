@@ -1861,9 +1861,11 @@ mod tests {
             (format!("{arch}.moe_latent_size"), u(256)),
         ];
 
+        const GGML_Q5_0: u32 = 6;
         for (fmt_label, format, ggml_ty) in [
             ("q8_0", WeightFormat::Q8_0, GGML_Q8_0),
             ("q4_k", WeightFormat::Q4_K, GGML_Q4_K),
+            ("q5_0", WeightFormat::Q5_0, GGML_Q5_0),
         ] {
             let mut raw_tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
             let mut seed = 100u64;
@@ -1884,6 +1886,23 @@ mod tests {
                         stacked_blocks.extend_from_slice(payload.bytes(SourceRole::Blocks));
                     }
                     raw_tensors.push((s.to_string(), dims, ggml_ty, stacked_blocks));
+                } else if (s == "token_embd.weight" || s.ends_with("in.weight"))
+                    && format == WeightFormat::Q5_0
+                    && shape.len() == 2
+                {
+                    let payload = poot_quant::test_support::encode::encode(
+                        format,
+                        shape[0],
+                        shape[1],
+                        &values(entry),
+                    )
+                    .unwrap();
+                    raw_tensors.push((
+                        s.to_string(),
+                        dims,
+                        ggml_ty,
+                        payload.bytes(SourceRole::Blocks).to_vec(),
+                    ));
                 } else if (s.contains(".ffn_latent_")
                     || s.contains("_shexp.weight")
                     || s.contains(".attn_q.")

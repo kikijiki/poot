@@ -2,8 +2,12 @@
 
 use crate::registry::Fixture;
 
+const BASE_JSON: &str = r#"{"model_type":"nemotron_h","vocab_size":48,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":4,"hybrid_override_pattern":"M*M-","mamba_num_heads":4,"mamba_head_dim":8,"ssm_state_size":4,"n_groups":2,"conv_kernel":3,"num_attention_heads":4,"num_key_value_heads":2,"attention_head_dim":8,"rms_norm_eps":1e-5,"max_position_embeddings":64,"tie_word_embeddings":false,"eos_token_id":47}"#;
+const MOE_JSON: &str = r#"{"model_type":"nemotron_h","vocab_size":48,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":4,"hybrid_override_pattern":"MEM*","mamba_num_heads":4,"mamba_head_dim":8,"ssm_state_size":4,"n_groups":2,"conv_kernel":4,"mamba_hidden_act":"silu","use_conv_bias":true,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"mlp_hidden_act":"relu2","n_routed_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":32,"n_shared_experts":1,"moe_shared_expert_intermediate_size":64,"routed_scaling_factor":2.5,"norm_topk_prob":true,"n_group":2,"topk_group":1,"norm_eps":1e-5,"layer_norm_epsilon":1e-5,"max_position_embeddings":64,"tie_word_embeddings":false,"bos_token_id":1,"eos_token_id":47}"#;
+const LATENT_MOE_JSON: &str = r#"{"model_type":"nemotron_h","vocab_size":48,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":4,"hybrid_override_pattern":"MEM*","mamba_num_heads":8,"mamba_head_dim":8,"ssm_state_size":4,"n_groups":2,"conv_kernel":4,"mamba_hidden_act":"silu","use_conv_bias":true,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"mlp_hidden_act":"relu2","n_routed_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":32,"moe_latent_size":32,"n_shared_experts":1,"moe_shared_expert_intermediate_size":64,"routed_scaling_factor":5.0,"norm_topk_prob":true,"n_group":1,"topk_group":1,"num_nextn_predict_layers":1,"mtp_hybrid_override_pattern":"*E","norm_eps":1e-5,"layer_norm_epsilon":1e-5,"max_position_embeddings":64,"tie_word_embeddings":false,"bos_token_id":1,"eos_token_id":47}"#;
+
 pub(crate) fn fixture_config() -> serde_json::Value {
-    serde_json::from_str(r#"{"model_type":"nemotron_h","vocab_size":48,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":4,"hybrid_override_pattern":"M*M-","mamba_num_heads":4,"mamba_head_dim":8,"ssm_state_size":4,"n_groups":2,"conv_kernel":3,"num_attention_heads":4,"num_key_value_heads":2,"attention_head_dim":8,"rms_norm_eps":1e-5,"max_position_embeddings":64,"tie_word_embeddings":false,"eos_token_id":47}"#).unwrap()
+    serde_json::from_str(BASE_JSON).unwrap()
 }
 
 pub(crate) fn hf_shapes(c: &serde_json::Value) -> Vec<(String, Vec<usize>)> {
@@ -25,12 +29,8 @@ pub(crate) fn hf_shapes(c: &serde_json::Value) -> Vec<(String, Vec<usize>)> {
     if !flag("tie_word_embeddings", false) {
         s.push(("lm_head.weight".into(), vec![vocab, w]));
     }
-    for (l, ch) in c["hybrid_override_pattern"]
-        .as_str()
-        .unwrap()
-        .chars()
-        .enumerate()
-    {
+    let pat = c["hybrid_override_pattern"].as_str().unwrap();
+    for (l, ch) in pat.chars().enumerate() {
         let mut p = |k: &str, d: &[usize]| s.push((format!("backbone.layers.{l}.{k}"), d.to_vec()));
         p("norm.weight", &[w]);
         match ch {
@@ -91,15 +91,9 @@ pub(crate) fn fixture() -> Fixture {
     let c = fixture_config();
     Fixture::bf16(c.clone(), hf_shapes(&c))
 }
-
 pub(crate) fn moe_fixture() -> Fixture {
-    from_json(
-        r#"{"model_type":"nemotron_h","vocab_size":48,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":4,"hybrid_override_pattern":"MEM*","mamba_num_heads":4,"mamba_head_dim":8,"ssm_state_size":4,"n_groups":2,"conv_kernel":4,"mamba_hidden_act":"silu","use_conv_bias":true,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"mlp_hidden_act":"relu2","n_routed_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":32,"n_shared_experts":1,"moe_shared_expert_intermediate_size":64,"routed_scaling_factor":2.5,"norm_topk_prob":true,"n_group":2,"topk_group":1,"norm_eps":1e-5,"layer_norm_epsilon":1e-5,"max_position_embeddings":64,"tie_word_embeddings":false,"bos_token_id":1,"eos_token_id":47}"#,
-    )
+    from_json(MOE_JSON)
 }
-
 pub(crate) fn latent_moe_fixture() -> Fixture {
-    from_json(
-        r#"{"model_type":"nemotron_h","vocab_size":48,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":4,"hybrid_override_pattern":"MEM*","mamba_num_heads":8,"mamba_head_dim":8,"ssm_state_size":4,"n_groups":2,"conv_kernel":4,"mamba_hidden_act":"silu","use_conv_bias":true,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"mlp_hidden_act":"relu2","n_routed_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":32,"moe_latent_size":32,"n_shared_experts":1,"moe_shared_expert_intermediate_size":64,"routed_scaling_factor":5.0,"norm_topk_prob":true,"n_group":1,"topk_group":1,"num_nextn_predict_layers":1,"mtp_hybrid_override_pattern":"*E","norm_eps":1e-5,"layer_norm_epsilon":1e-5,"max_position_embeddings":64,"tie_word_embeddings":false,"bos_token_id":1,"eos_token_id":47}"#,
-    )
+    from_json(LATENT_MOE_JSON)
 }

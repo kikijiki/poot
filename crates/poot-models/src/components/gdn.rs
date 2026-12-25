@@ -152,7 +152,8 @@ pub struct GdnParams {
     norm: NormParams,
     order: GdnHeadOrder,
     chunk: usize,
-    fused_projections: bool,
+    fused_qkvz: bool,
+    fused_ba: bool,
     log_decay: bool,
     output_gate: OutputGate,
 }
@@ -161,8 +162,8 @@ impl GdnParams {
     /// `key_heads` query/key heads and `value_heads` value heads of `head_dim` channels each, a
     /// conv of `kernel` taps over the mixed channels and `norm` (its epsilon) for the L2 norm and the
     /// gated RMSNorm, with the checkpoint's value-head `order`. The projections are separate and the
-    /// decay stored as the decay itself (a GGUF); see [`Self::with_fused_projections`] and
-    /// [`Self::with_log_decay`] for an HF checkpoint.
+    /// decay stored as the decay itself (a GGUF); see [`Self::with_fused_projections`],
+    /// [`Self::with_fused_ba`] and [`Self::with_log_decay`] for grouped-projection and HF forms.
     pub fn new(
         key_heads: usize,
         value_heads: usize,
@@ -178,7 +179,8 @@ impl GdnParams {
             norm,
             order,
             chunk: DEFAULT_CHUNK,
-            fused_projections: false,
+            fused_qkvz: false,
+            fused_ba: false,
             log_decay: false,
             output_gate: OutputGate::Silu,
         })
@@ -188,7 +190,18 @@ impl GdnParams {
     /// head, instead of one projection per quantity.
     pub fn with_fused_projections(self) -> Self {
         Self {
-            fused_projections: true,
+            fused_qkvz: true,
+            fused_ba: true,
+            ..self
+        }
+    }
+
+    /// The layer stores `ssm_ba` grouped per key head (`[key_heads, 2 * n_rep]`, llama.cpp GGUF
+    /// `qwen3next`), while `qkvz` is either split into `(attn_qkv, attn_gate)` or legacy-fused in
+    /// `ssm_in`.
+    pub fn with_fused_ba(self) -> Self {
+        Self {
+            fused_ba: true,
             ..self
         }
     }
@@ -235,26 +248,28 @@ impl GdnParams {
     }
 }
 
-/// The input projections: one per quantity, or the two fused ones of an HF checkpoint.
+/// The `q|k|v` and output-gate `z` input projections: separate (`attn_qkv` and `attn_gate`) or one
+/// projection whose rows group per key head (`in_proj_qkvz` / legacy `ssm_in`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Projections {
-    Split {
-        qkv: Weight,
-        z: Weight,
-        beta: Weight,
-        alpha: Weight,
-    },
-    Fused {
-        qkvz: Weight,
-        ba: Weight,
-    },
+enum QkvzProj {
+    Split { qkv: Weight, z: Weight },
+    Fused(Weight),
+}
+
+/// The `beta` and `alpha` input projections: separate (`ssm_beta` and `ssm_alpha`) or one
+/// projection whose rows group per key head (`in_proj_ba` / `ssm_ba`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BaProj {
+    Split { beta: Weight, alpha: Weight },
+    Fused(Weight),
 }
 
 /// A layer's GDN weights: the input projections, the `dt_bias`, the conv kernel, the decay factor,
 /// the gated norm scale and the output projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GdnWeights {
-    projections: Projections,
+    qkvz: QkvzProj,
+    ba: BaProj,
     dt_bias: Weight,
     conv: ConvWeights,
     decay: Weight,
@@ -276,21 +291,25 @@ impl GdnWeights {
         let w = |role, shape: &[usize]| Weight::new(map, id(role), shape);
         let d = p.dims;
         let (value_dim, heads) = (d.value_dim(), d.value_heads);
-        let projections = if p.fused_projections {
-            Projections::Fused {
-                qkvz: w(GdnRole::Qkvz, &[d.conv_channels() + value_dim, width])?,
-                ba: w(GdnRole::Ba, &[2 * heads, width])?,
-            }
+        let qkvz = if p.fused_qkvz || (p.fused_ba && map.handle(id(GdnRole::Qkvz)).is_some()) {
+            QkvzProj::Fused(w(GdnRole::Qkvz, &[d.conv_channels() + value_dim, width])?)
         } else {
-            Projections::Split {
+            QkvzProj::Split {
                 qkv: w(GdnRole::Qkv, &[d.conv_channels(), width])?,
                 z: w(GdnRole::Z, &[value_dim, width])?,
+            }
+        };
+        let ba = if p.fused_ba {
+            BaProj::Fused(w(GdnRole::Ba, &[2 * heads, width])?)
+        } else {
+            BaProj::Split {
                 beta: w(GdnRole::Beta, &[heads, width])?,
                 alpha: w(GdnRole::Alpha, &[heads, width])?,
             }
         };
         Ok(Self {
-            projections,
+            qkvz,
+            ba,
             dt_bias: w(GdnRole::DtBias, &[heads])?,
             conv: ConvWeights::new(map, id(GdnRole::Conv), None, &p.conv)?,
             decay: w(GdnRole::A, &[heads])?,
@@ -308,27 +327,39 @@ struct Projected {
     alpha: Traced,
 }
 
-/// Project `x` (`[rows, tokens, width]`) through `w`. A fused HF layer's rows group per key head,
+/// Project `x` (`[rows, tokens, width]`) through `w`. A fused projection's rows group per key head,
 /// `[key_heads, 2 * head_dim + 2 * n_rep * head_dim]` for `q|k|v|z` and `[key_heads, 2 * n_rep]` for
 /// `b|a`: they are split on the projected activations, and each value part lands in grouped head
 /// order.
 fn project(b: &Builder, x: Traced, w: &GdnWeights, d: &GdnDims) -> Result<Projected, TraceError> {
-    match &w.projections {
-        Projections::Split {
-            qkv,
-            z,
-            beta,
-            alpha,
-        } => Ok(Projected {
+    let shape = b.aval(x)?.shape;
+    let (rows, t) = (shape[0], shape[1]);
+    let (hk, hd, rep) = (d.key_heads, d.head_dim, d.n_rep());
+    match (&w.qkvz, &w.ba) {
+        (QkvzProj::Split { qkv, z }, BaProj::Split { beta, alpha }) => Ok(Projected {
             qkv: linear(b, x, qkv, None)?,
             z: linear(b, x, z, None)?,
             beta: linear(b, x, beta, None)?,
             alpha: linear(b, x, alpha, None)?,
         }),
-        Projections::Fused { qkvz, ba } => {
-            let shape = b.aval(x)?.shape;
-            let (rows, t) = (shape[0], shape[1]);
-            let (hk, hd, rep) = (d.key_heads, d.head_dim, d.n_rep());
+        (QkvzProj::Split { qkv, z }, BaProj::Fused(ba)) => {
+            let qkv = linear(b, x, qkv, None)?;
+            let z = linear(b, x, z, None)?;
+            let pairs = b.reshape(linear(b, x, ba, None)?, vec![rows, t, hk, 2 * rep])?;
+            let gate = |from: usize| {
+                Ok::<_, TraceError>(b.reshape(
+                    b.slice(pairs, 3, from, from + rep)?,
+                    vec![rows, t, d.value_heads],
+                )?)
+            };
+            Ok(Projected {
+                qkv,
+                z,
+                beta: gate(0)?,
+                alpha: gate(rep)?,
+            })
+        }
+        (QkvzProj::Fused(qkvz), BaProj::Fused(ba)) => {
             let grouped = b.reshape(
                 linear(b, x, qkvz, None)?,
                 vec![rows, t, hk, 2 * hd + 2 * rep * hd],
@@ -355,6 +386,9 @@ fn project(b: &Builder, x: Traced, w: &GdnWeights, d: &GdnDims) -> Result<Projec
                 beta: gate(0)?,
                 alpha: gate(rep)?,
             })
+        }
+        (QkvzProj::Fused(_), BaProj::Split { .. }) => {
+            unreachable!("GdnWeights::new never pairs fused qkvz with split ba")
         }
     }
 }

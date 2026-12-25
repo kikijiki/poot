@@ -4129,6 +4129,8 @@ poot-models	poot-models	model-free	architectures::qwen3next::tests::a_missing_re
 poot-models	poot-models	model-free	architectures::qwen3next::tests::bf16_and_q8_0_stores_trace_through_the_one_body
 poot-models	poot-models	model-free	architectures::qwen3next::tests::chunked_prefill_continuing_from_the_carried_state_equals_token_by_token_decode
 poot-models	poot-models	model-free	architectures::qwen3next::tests::layer_types_name_the_schedule_and_the_interval_is_its_default
+poot-models	poot-models	model-free	architectures::qwen3next::tests::qwen3next_gguf_split_and_legacy_ssm_in_equal_the_hf_model
+poot-models	poot-models	model-free	architectures::qwen3next::tests::serialized_qwen3next_gguf_with_3d_q4_k_and_q5_k_experts_loads_and_matches_decoded_f32
 poot-models	poot-models	model-free	architectures::qwen3next::tests::the_family_is_keyed_by_the_hf_model_type_and_the_gguf_architecture
 poot-models	poot-models	model-free	architectures::qwen3next::tests::the_fixture_generates_the_recorded_tokens
 poot-models	poot-models	model-free	architectures::qwen3next::tests::the_gguf_spelling_of_the_fixture_equals_the_hf_model
@@ -4474,6 +4476,7 @@ poot-models	poot-models	model-free	registry::tests::qwen2_5_eos_is_the_union_of_
 poot-models	poot-models	real-dims	architectures::deepseek4::tests::a_real_dims_fp4_expert_projection_equals_the_hand_decoded_column_real_dims
 poot-models	poot-models	real-dims	architectures::deepseek4::tests::a_real_dims_layer_fixture_compiles_for_every_backend_real_dims
 poot-models	poot-models	real-dims	architectures::nemotron_h::tests::nemotron_3_nano_30b_and_super_120b_real_dims_compile_across_reference_targets_real_dims
+poot-models	poot-models	real-dims	architectures::qwen3next::tests::qwen3_next_80b_a3b_q4_k_m_and_q5_k_m_real_dims_compile_on_ptx_real_dims
 poot-models	poot-models	real-dims	architectures::qwen4exp::qsa::tests::the_block_keys_at_depth_are_the_repooled_ones_real_dims
 poot-models	poot-models	real-dims	architectures::qwen4exp::qsa::tests::the_depth_sweep_selects_what_a_full_repool_selects_real_dims
 poot-models	poot-models::aie_qwen_refusals	model-free	an_xdna2_step_of_an_unconfigured_width_is_a_typed_refusal

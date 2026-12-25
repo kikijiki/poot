@@ -1,17 +1,19 @@
-//! Qwen3-Next (HF `qwen3_next`; GGUF `qwen35moe`) behind [`Model`]: a hybrid stack whose mixer is a
-//! Gated DeltaNet linear-attention layer ([`gdn`]) on most layers and gated full attention
-//! (`components::attention` with the output gate) on every `full_attention_interval`-th, each followed
-//! by the same routed mixture of experts with a sigmoid-gated shared expert ([`moe`]).
+//! Qwen3-Next (HF `qwen3_next`; GGUF `qwen3next` and `qwen35moe`) behind [`Model`]: a hybrid stack
+//! whose mixer is a Gated DeltaNet linear-attention layer ([`gdn`]) on most layers and gated full
+//! attention (`components::attention` with the output gate) on every `full_attention_interval`-th,
+//! each followed by the same routed mixture of experts with a sigmoid-gated shared expert ([`moe`]).
 //!
 //! The body is `standard_stack` over `standard_layer`: `x += mixer(norm(x)); x += moe(norm(x))`. The
 //! step carries the attention layers' KV caches and, for each GDN layer, its conv window and its
 //! state matrices, so a prompt prefilled in chunks continues exactly where the previous chunk stopped
 //! and one token is a decode step.
 //!
-//! The two checkpoint formats spell the layer differently (see `components::gdn`): an HF checkpoint
+//! The checkpoint formats spell the layer differently (see `components::gdn_names`): an HF checkpoint
 //! stores the fused `in_proj_qkvz`/`in_proj_ba`, `A_log`, value heads grouped by key head and
-//! zero-centered norms (`1 + w`); a GGUF stores one projection per quantity, `ssm_a` already negative,
-//! tiled value heads and norms with the one folded in. Both build the same graph.
+//! zero-centered norms (`1 + w`); a `qwen3next` GGUF keeps grouped value heads and grouped `ssm_ba`
+//! (with either split `attn_qkv` + `attn_gate` or legacy `ssm_in`), `ssm_a` already negative and
+//! norms with the one folded in; a `qwen35moe` GGUF stores one projection per quantity with tiled
+//! value heads. All build the same graph.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -47,50 +49,93 @@ pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
     keys: &[
         (ConfigSource::HfModelType, "qwen3_next"),
         (ConfigSource::GgufArchitecture, "qwen35moe"),
+        (ConfigSource::GgufArchitecture, "qwen3next"),
     ],
     build,
 };
 
-/// Qwen3-Next's config facts: `Qwen3NextConfig`'s defaults. The class declares no `eos_token_id`: a
-/// checkpoint names it. A GGUF must name its RoPE base (`gguf_theta: None`).
-const SPEC: DenseSpec = DenseSpec {
-    family: FAMILY,
-    gguf: dense_keys!("qwen35moe"),
-    hf_theta: 10_000.0,
-    gguf_theta: None,
-    eps: 1e-6,
-    eos: None,
-};
+/// Config keys for one GGUF architecture prefix (`qwen35moe.*` or `qwen3next.*`) paired with HF's
+/// `Qwen3NextConfig` keys and defaults. The class declares no `eos_token_id`: a checkpoint names it.
+/// A GGUF must name its RoPE base (`gguf_theta: None`).
+#[derive(Clone, Copy)]
+struct Keys {
+    spec: DenseSpec,
+    expert_inter: ConfigField,
+    shared_inter: ConfigField,
+    experts: ConfigField,
+    top_k: ConfigField,
+    norm_topk_prob: ConfigField,
+    key_heads: ConfigField,
+    value_heads: ConfigField,
+    key_head_dim: ConfigField,
+    conv_kernel: ConfigField,
+    inner_size: ConfigField,
+    interval: ConfigField,
+    recurrent_layers: &'static str,
+    rotary_dim: ConfigField,
+    nextn_layers: ConfigField,
+}
 
-/// The per-expert FFN width, not the (unused) dense layers' `intermediate_size`.
-const EXPERT_INTER: ConfigField = ConfigField::new(
-    "moe_intermediate_size",
-    "qwen35moe.expert_feed_forward_length",
-);
-const SHARED_INTER: ConfigField = ConfigField::new(
-    "shared_expert_intermediate_size",
-    "qwen35moe.expert_shared_feed_forward_length",
-);
-const EXPERTS: ConfigField = ConfigField::new("num_experts", "qwen35moe.expert_count");
-const TOP_K: ConfigField = ConfigField::new("num_experts_per_tok", "qwen35moe.expert_used_count");
-const NORM_TOPK_PROB: ConfigField =
-    ConfigField::new("norm_topk_prob", "qwen35moe.expert_weights_norm");
-const KEY_HEADS: ConfigField =
-    ConfigField::new("linear_num_key_heads", "qwen35moe.ssm.group_count");
-const VALUE_HEADS: ConfigField =
-    ConfigField::new("linear_num_value_heads", "qwen35moe.ssm.time_step_rank");
-const KEY_HEAD_DIM: ConfigField =
-    ConfigField::new("linear_key_head_dim", "qwen35moe.ssm.state_size");
+macro_rules! qwen3next_keys {
+    ($arch:literal) => {
+        Keys {
+            spec: DenseSpec {
+                family: FAMILY,
+                gguf: dense_keys!($arch),
+                hf_theta: 10_000.0,
+                gguf_theta: None,
+                eps: 1e-6,
+                eos: None,
+            },
+            expert_inter: ConfigField::new(
+                "moe_intermediate_size",
+                concat!($arch, ".expert_feed_forward_length"),
+            ),
+            shared_inter: ConfigField::new(
+                "shared_expert_intermediate_size",
+                concat!($arch, ".expert_shared_feed_forward_length"),
+            ),
+            experts: ConfigField::new("num_experts", concat!($arch, ".expert_count")),
+            top_k: ConfigField::new("num_experts_per_tok", concat!($arch, ".expert_used_count")),
+            norm_topk_prob: ConfigField::new(
+                "norm_topk_prob",
+                concat!($arch, ".expert_weights_norm"),
+            ),
+            key_heads: ConfigField::new("linear_num_key_heads", concat!($arch, ".ssm.group_count")),
+            value_heads: ConfigField::new(
+                "linear_num_value_heads",
+                concat!($arch, ".ssm.time_step_rank"),
+            ),
+            key_head_dim: ConfigField::new(
+                "linear_key_head_dim",
+                concat!($arch, ".ssm.state_size"),
+            ),
+            conv_kernel: ConfigField::new(
+                "linear_conv_kernel_dim",
+                concat!($arch, ".ssm.conv_kernel"),
+            ),
+            inner_size: ConfigField::new("", concat!($arch, ".ssm.inner_size")),
+            interval: ConfigField::new(
+                "full_attention_interval",
+                concat!($arch, ".full_attention_interval"),
+            ),
+            recurrent_layers: concat!($arch, ".attention.recurrent_layers"),
+            rotary_dim: ConfigField::new("", concat!($arch, ".rope.dimension_count")),
+            nextn_layers: nextn_field!($arch),
+        }
+    };
+}
+
+const QWEN35MOE_KEYS: Keys = qwen3next_keys!("qwen35moe");
+const QWEN3NEXT_KEYS: Keys = qwen3next_keys!("qwen3next");
 const VALUE_HEAD_DIM: ConfigField = ConfigField::hf("linear_value_head_dim");
-const CONV_KERNEL: ConfigField =
-    ConfigField::new("linear_conv_kernel_dim", "qwen35moe.ssm.conv_kernel");
-const INNER_SIZE: ConfigField = ConfigField::new("", "qwen35moe.ssm.inner_size");
-const INTERVAL: ConfigField = ConfigField::new(
-    "full_attention_interval",
-    "qwen35moe.full_attention_interval",
-);
-const ROTARY_DIM: ConfigField = ConfigField::new("", "qwen35moe.rope.dimension_count");
-const NEXTN_LAYERS: ConfigField = nextn_field!("qwen35moe");
+
+fn keys_of(raw: &RawConfig<'_>) -> &'static Keys {
+    match raw {
+        RawConfig::Gguf(gguf) if gguf.architecture() == Some("qwen3next") => &QWEN3NEXT_KEYS,
+        RawConfig::Gguf(_) | RawConfig::HfJson { .. } => &QWEN35MOE_KEYS,
+    }
+}
 
 /// One layer's mixer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,12 +164,13 @@ pub(crate) struct Qwen3NextParams {
 }
 
 impl Qwen3NextParams {
-    /// Reads the typed config from an HF `config.json` or a GGUF index (`qwen35moe`); a field the family
-    /// cannot serve is a typed [`ModelError::Config`] naming it.
+    /// Reads the typed config from an HF `config.json` or a GGUF index (`qwen3next` or
+    /// `qwen35moe`); a field the family cannot serve is a typed [`ModelError::Config`] naming it.
     pub(crate) fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
         let fields = Fields::new(raw, FAMILY);
-        let dims = DenseDims::read_with_inter(&fields, &SPEC, EXPERT_INTER)?;
-        let layers = trunk_layers(&fields, NEXTN_LAYERS, dims.layers)?;
+        let keys = keys_of(raw);
+        let dims = DenseDims::read_with_inter(&fields, &keys.spec, keys.expert_inter)?;
+        let layers = trunk_layers(&fields, keys.nextn_layers, dims.layers)?;
         let table = names_of(raw).gdn;
         let hf = matches!(raw, RawConfig::HfJson { .. });
         if hf {
@@ -170,9 +216,10 @@ impl Qwen3NextParams {
                 }
                 ((dims.head_dim as f32 * factor) as usize).max(1)
             }
-            RawConfig::Gguf(_) => match fields.opt_u64(ROTARY_DIM)? {
-                Some(n) => usize::try_from(n)
-                    .map_err(|_| fields.error(fields.key(ROTARY_DIM), ConfigReason::WrongType))?,
+            RawConfig::Gguf(_) => match fields.opt_u64(keys.rotary_dim)? {
+                Some(n) => usize::try_from(n).map_err(|_| {
+                    fields.error(fields.key(keys.rotary_dim), ConfigReason::WrongType)
+                })?,
                 None => dims.head_dim,
             },
         };
@@ -181,54 +228,54 @@ impl Qwen3NextParams {
             dims.kv_heads,
             dims.head_dim,
             false,
-            dims.rope(&fields, &SPEC, rotary)?,
+            dims.rope(&fields, &keys.spec, rotary)?,
         )
         .and_then(|a| a.with_output_gate())
         .map_err(|e| e.for_family(FAMILY))?
         .with_qk_norm(QkNorm::PerHead(norm));
 
         // The GDN's key and value heads share one width.
-        let head_dim = fields.count(KEY_HEAD_DIM, None)?;
+        let head_dim = fields.count(keys.key_head_dim, None)?;
         if let Some(value_dim) = fields.opt_u64(VALUE_HEAD_DIM)?
             && value_dim as usize != head_dim
         {
             return Err(fields.error("linear_value_head_dim", ConfigReason::Unsupported));
         }
         let (key_heads, value_heads) = (
-            fields.count(KEY_HEADS, None)?,
-            fields.count(VALUE_HEADS, None)?,
+            fields.count(keys.key_heads, None)?,
+            fields.count(keys.value_heads, None)?,
         );
-        if let Some(inner) = fields.opt_u64(INNER_SIZE)?
+        if let Some(inner) = fields.opt_u64(keys.inner_size)?
             && inner as usize != value_heads * head_dim
         {
-            return Err(fields.error(fields.key(INNER_SIZE), ConfigReason::Unsupported));
+            return Err(fields.error(fields.key(keys.inner_size), ConfigReason::Unsupported));
         }
         let gdn = table
             .params(
                 key_heads,
                 value_heads,
                 head_dim,
-                fields.count(CONV_KERNEL, None)?,
+                fields.count(keys.conv_kernel, None)?,
                 NormParams::new(eps).map_err(|e| e.for_family(FAMILY))?,
             )
             .map_err(|e| e.for_family(FAMILY))?;
 
         // HF's class default renormalizes the selected routes; llama.cpp's graph always does.
-        let renormalize = fields.flag(NORM_TOPK_PROB, true)?;
+        let renormalize = fields.flag(keys.norm_topk_prob, true)?;
         let moe = MoeParams::new(
             FAMILY,
             dims.width,
             dims.inter,
-            fields.count(EXPERTS, None)?,
-            fields.count(TOP_K, None)?,
+            fields.count(keys.experts, None)?,
+            fields.count(keys.top_k, None)?,
             RouterKind::SoftmaxTopK { renormalize },
         )?
-        .with_shared(fields.count(SHARED_INTER, None)?)
+        .with_shared(fields.count(keys.shared_inter, None)?)
         .and_then(|m| m.with_shared_gate())
         .map_err(|e| e.for_family(FAMILY))?;
 
         Ok(Self {
-            kinds: layer_kinds(&fields, layers)?,
+            kinds: layer_kinds(&fields, keys, layers, dims.layers)?,
             layer: LayerParams::new(norm),
             stack: StackParams::new(norm),
             attention,
@@ -245,9 +292,15 @@ impl Qwen3NextParams {
 }
 
 /// Which layers are full attention: HF names them in `layer_types` (`"full_attention"` or
-/// `"linear_attention"` per layer) or by `full_attention_interval` (default 4), where layer `i` is full
-/// attention iff `(i + 1)` is a multiple of the interval; a GGUF states the interval.
-fn layer_kinds(fields: &Fields<'_>, layers: usize) -> Result<Vec<LayerKind>, ModelError> {
+/// `"linear_attention"` per layer), a GGUF may name `<arch>.attention.recurrent_layers` (booleans
+/// over the trunk or all blocks), and otherwise `full_attention_interval` (default 4) makes layer
+/// `i` full attention iff `(i + 1)` is a multiple of the interval.
+fn layer_kinds(
+    fields: &Fields<'_>,
+    keys: &Keys,
+    layers: usize,
+    total_blocks: usize,
+) -> Result<Vec<LayerKind>, ModelError> {
     if let RawConfig::HfJson { config, .. } = fields.raw()
         && let Some(types) = config.get("layer_types").filter(|v| !v.is_null())
     {
@@ -265,11 +318,32 @@ fn layer_kinds(fields: &Fields<'_>, layers: usize) -> Result<Vec<LayerKind>, Mod
             })
             .collect();
     }
-    let interval = match fields.opt_u64(INTERVAL)? {
+    if let RawConfig::Gguf(gguf) = fields.raw()
+        && let Some(recurrent) = gguf.get(keys.recurrent_layers)
+    {
+        let wrong = || fields.error(keys.recurrent_layers, ConfigReason::WrongType);
+        let arr = recurrent.as_array().ok_or_else(wrong)?;
+        if arr.len() != layers && arr.len() != total_blocks {
+            return Err(fields.error(
+                keys.recurrent_layers,
+                ConfigReason::Length {
+                    expected: total_blocks,
+                },
+            ));
+        }
+        return arr[..layers]
+            .iter()
+            .map(|elem| match elem.as_bool().ok_or_else(wrong)? {
+                true => Ok(LayerKind::LinearAttention),
+                false => Ok(LayerKind::FullAttention),
+            })
+            .collect();
+    }
+    let interval = match fields.opt_u64(keys.interval)? {
         None => 4,
-        Some(0) => return Err(fields.error(fields.key(INTERVAL), ConfigReason::Zero)),
+        Some(0) => return Err(fields.error(fields.key(keys.interval), ConfigReason::Zero)),
         Some(n) => usize::try_from(n)
-            .map_err(|_| fields.error(fields.key(INTERVAL), ConfigReason::WrongType))?,
+            .map_err(|_| fields.error(fields.key(keys.interval), ConfigReason::WrongType))?,
     };
     Ok((0..layers)
         .map(|l| {
@@ -355,55 +429,62 @@ const HF_NAMES: Names = Names {
     },
 };
 
-const GGUF_NAMES: Names = Names {
-    prefix: "blk.",
-    embed: "token_embd.weight",
-    final_norm: "output_norm.weight",
-    head: "output",
-    attn_norm: ".attn_norm.weight",
-    ffn_norm: ".post_attention_norm.weight",
-    attention: AttentionNames {
-        q: ".attn_q",
-        k: ".attn_k",
-        v: ".attn_v",
-        o: ".attn_output",
-        q_norm: ".attn_q_norm.weight",
-        k_norm: ".attn_k_norm.weight",
+const GGUF_EXPERTS: &[ExpertNames] = &[
+    ExpertNames {
+        proj: ExpertProj::Gate,
+        stack: Some(".ffn_gate_exps.weight"),
+        each: None,
+        bias: None,
     },
-    gdn: GdnTable::GGUF,
-    moe: MoeNames {
+    ExpertNames {
+        proj: ExpertProj::Up,
+        stack: Some(".ffn_up_exps.weight"),
+        each: None,
+        bias: None,
+    },
+    ExpertNames {
+        proj: ExpertProj::Down,
+        stack: Some(".ffn_down_exps.weight"),
+        each: None,
+        bias: None,
+    },
+];
+
+const fn gguf_names(gdn: GdnTable) -> Names {
+    Names {
         prefix: "blk.",
-        router: ".ffn_gate_inp",
-        router_bias: None,
-        latent: None,
-        shared: Some(SharedNames {
-            gate: Some(".ffn_gate_shexp"),
-            up: ".ffn_up_shexp",
-            down: ".ffn_down_shexp",
-            scalar_gate: Some(".ffn_gate_inp_shexp"),
-        }),
-        experts: &[
-            ExpertNames {
-                proj: ExpertProj::Gate,
-                stack: Some(".ffn_gate_exps.weight"),
-                each: None,
-                bias: None,
-            },
-            ExpertNames {
-                proj: ExpertProj::Up,
-                stack: Some(".ffn_up_exps.weight"),
-                each: None,
-                bias: None,
-            },
-            ExpertNames {
-                proj: ExpertProj::Down,
-                stack: Some(".ffn_down_exps.weight"),
-                each: None,
-                bias: None,
-            },
-        ],
-    },
-};
+        embed: "token_embd.weight",
+        final_norm: "output_norm.weight",
+        head: "output",
+        attn_norm: ".attn_norm.weight",
+        ffn_norm: ".post_attention_norm.weight",
+        attention: AttentionNames {
+            q: ".attn_q",
+            k: ".attn_k",
+            v: ".attn_v",
+            o: ".attn_output",
+            q_norm: ".attn_q_norm.weight",
+            k_norm: ".attn_k_norm.weight",
+        },
+        gdn,
+        moe: MoeNames {
+            prefix: "blk.",
+            router: ".ffn_gate_inp",
+            router_bias: None,
+            latent: None,
+            shared: Some(SharedNames {
+                gate: Some(".ffn_gate_shexp"),
+                up: ".ffn_up_shexp",
+                down: ".ffn_down_shexp",
+                scalar_gate: Some(".ffn_gate_inp_shexp"),
+            }),
+            experts: GGUF_EXPERTS,
+        },
+    }
+}
+
+const GGUF_QWEN35MOE_NAMES: Names = gguf_names(GdnTable::GGUF);
+const GGUF_QWEN3NEXT_NAMES: Names = gguf_names(GdnTable::GGUF_QWEN3NEXT);
 
 /// The weight map of a checkpoint: the model-level weights and, per layer, the two norms, the
 /// mixer's weights its kind names and the routed block.
@@ -480,9 +561,10 @@ pub(crate) struct Qwen3Next {
 
 /// The tensor names of the checkpoint format `raw` comes from.
 fn names_of(raw: &RawConfig<'_>) -> &'static Names {
-    match raw.source() {
-        ConfigSource::HfModelType => &HF_NAMES,
-        ConfigSource::GgufArchitecture => &GGUF_NAMES,
+    match raw {
+        RawConfig::HfJson { .. } => &HF_NAMES,
+        RawConfig::Gguf(gguf) if gguf.architecture() == Some("qwen3next") => &GGUF_QWEN3NEXT_NAMES,
+        RawConfig::Gguf(_) => &GGUF_QWEN35MOE_NAMES,
     }
 }
 
@@ -595,7 +677,7 @@ mod tests {
     use super::*;
     use crate::components::gdn_names::converter::{
         HfProjections, LayerDims, layer_metadata, nextn_key, plus_one, write_layer,
-        write_nextn_block,
+        write_nextn_block, write_qwen3next_layer,
     };
     use crate::components::standard::oracle::run_step;
     use crate::components::testing::{
@@ -881,7 +963,8 @@ mod tests {
         assert_eq!(kinds(&config), [F, L, L, F]);
     }
 
-    /// The registry resolves both spellings to this family.
+    /// The registry resolves HF `qwen3_next` and both GGUF spellings (`qwen35moe`, `qwen3next`) to
+    /// this family.
     #[test]
     fn the_family_is_keyed_by_the_hf_model_type_and_the_gguf_architecture() {
         assert_eq!(
@@ -889,6 +972,7 @@ mod tests {
             &[
                 (ConfigSource::HfModelType, "qwen3_next"),
                 (ConfigSource::GgufArchitecture, "qwen35moe"),
+                (ConfigSource::GgufArchitecture, "qwen3next"),
             ]
         );
     }
@@ -1199,5 +1283,547 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    fn qwen3next_gguf_of(
+        fx: &Fixture,
+        legacy_ssm_in: bool,
+        nextn: bool,
+    ) -> (Vec<(String, GgufValue)>, Vec<GgufTensor>) {
+        let n = |f: &str| crate::registry::Fixture::count(&fx.config, f);
+        let gdn = LayerDims {
+            width: n("hidden_size"),
+            key_heads: n("linear_num_key_heads"),
+            value_heads: n("linear_num_value_heads"),
+            head_dim: n("linear_key_head_dim"),
+            kernel: n("linear_conv_kernel_dim"),
+        };
+        let w = gdn.width;
+        let experts = n("num_experts");
+        let layers = n("num_hidden_layers");
+        let vals = |key: &str| values(fx.store.get(key).unwrap_or_else(|| panic!("{key}")));
+        let mut tensors: Vec<GgufTensor> = Vec::new();
+        let mut put = |name: String, shape: Vec<usize>, data: Vec<f32>| {
+            assert_eq!(data.len(), shape.iter().product::<usize>(), "{name}");
+            tensors.push(gguf_tensor(&name, &f32_entry(shape, &data)));
+        };
+        let vocab = n("vocab_size");
+        put(
+            "token_embd.weight".into(),
+            vec![vocab, w],
+            vals("model.embed_tokens.weight"),
+        );
+        put(
+            "output_norm.weight".into(),
+            vec![w],
+            plus_one(vals("model.norm.weight")),
+        );
+        put(
+            "output.weight".into(),
+            vec![vocab, w],
+            vals("lm_head.weight"),
+        );
+        for l in 0..layers {
+            let hf = |s: &str| format!("model.layers.{l}.{s}");
+            let gg = |s: &str| format!("blk.{l}.{s}");
+            put(
+                gg("attn_norm.weight"),
+                vec![w],
+                plus_one(vals(&hf("input_layernorm.weight"))),
+            );
+            put(
+                gg("post_attention_norm.weight"),
+                vec![w],
+                plus_one(vals(&hf("post_attention_layernorm.weight"))),
+            );
+            if fx.store.contains(&hf("self_attn.q_proj.weight")) {
+                let (heads, kv, d) = (
+                    n("num_attention_heads"),
+                    n("num_key_value_heads"),
+                    n("head_dim"),
+                );
+                put(
+                    gg("attn_q.weight"),
+                    vec![2 * heads * d, w],
+                    vals(&hf("self_attn.q_proj.weight")),
+                );
+                put(
+                    gg("attn_k.weight"),
+                    vec![kv * d, w],
+                    vals(&hf("self_attn.k_proj.weight")),
+                );
+                put(
+                    gg("attn_v.weight"),
+                    vec![kv * d, w],
+                    vals(&hf("self_attn.v_proj.weight")),
+                );
+                put(
+                    gg("attn_output.weight"),
+                    vec![w, heads * d],
+                    vals(&hf("self_attn.o_proj.weight")),
+                );
+                put(
+                    gg("attn_q_norm.weight"),
+                    vec![d],
+                    plus_one(vals(&hf("self_attn.q_norm.weight"))),
+                );
+                put(
+                    gg("attn_k_norm.weight"),
+                    vec![d],
+                    plus_one(vals(&hf("self_attn.k_norm.weight"))),
+                );
+            } else {
+                write_qwen3next_layer(
+                    gdn,
+                    legacy_ssm_in,
+                    &|suffix| vals(&hf(&format!("linear_attn.{suffix}"))),
+                    &gg,
+                    &mut put,
+                );
+            }
+            let (inter, shared) = (
+                n("moe_intermediate_size"),
+                n("shared_expert_intermediate_size"),
+            );
+            put(
+                gg("ffn_gate_inp.weight"),
+                vec![experts, w],
+                vals(&hf("mlp.gate.weight")),
+            );
+            for (proj, name, out, k) in [
+                ("gate_proj", "ffn_gate_exps.weight", inter, w),
+                ("up_proj", "ffn_up_exps.weight", inter, w),
+                ("down_proj", "ffn_down_exps.weight", w, inter),
+            ] {
+                let stack: Vec<f32> = (0..experts)
+                    .flat_map(|e| vals(&hf(&format!("mlp.experts.{e}.{proj}.weight"))))
+                    .collect();
+                put(gg(name), vec![experts, out, k], stack);
+            }
+            put(
+                gg("ffn_gate_shexp.weight"),
+                vec![shared, w],
+                vals(&hf("mlp.shared_expert.gate_proj.weight")),
+            );
+            put(
+                gg("ffn_up_shexp.weight"),
+                vec![shared, w],
+                vals(&hf("mlp.shared_expert.up_proj.weight")),
+            );
+            put(
+                gg("ffn_down_shexp.weight"),
+                vec![w, shared],
+                vals(&hf("mlp.shared_expert.down_proj.weight")),
+            );
+            put(
+                gg("ffn_gate_inp_shexp.weight"),
+                vec![w],
+                vals(&hf("mlp.shared_expert_gate.weight")),
+            );
+        }
+        if nextn {
+            write_nextn_block(w, layers, &mut put);
+        }
+        let u = |v: usize| GgufValue::U32(v as u32);
+        let mut kvs = vec![
+            (
+                "general.architecture".to_string(),
+                GgufValue::Str("qwen3next".into()),
+            ),
+            ("qwen3next.embedding_length".to_string(), u(w)),
+            (
+                "qwen3next.block_count".to_string(),
+                u(layers + usize::from(nextn)),
+            ),
+            (
+                "qwen3next.attention.head_count".to_string(),
+                u(n("num_attention_heads")),
+            ),
+            (
+                "qwen3next.attention.head_count_kv".to_string(),
+                u(n("num_key_value_heads")),
+            ),
+            (
+                "qwen3next.attention.key_length".to_string(),
+                u(n("head_dim")),
+            ),
+            (
+                "qwen3next.attention.layer_norm_rms_epsilon".to_string(),
+                GgufValue::F32(fx.config["rms_norm_eps"].as_f64().unwrap() as f32),
+            ),
+            (
+                "qwen3next.context_length".to_string(),
+                u(n("max_position_embeddings")),
+            ),
+            (
+                "qwen3next.rope.freq_base".to_string(),
+                GgufValue::F32(fx.config["rope_theta"].as_f64().unwrap() as f32),
+            ),
+            (
+                "qwen3next.rope.dimension_count".to_string(),
+                u(
+                    (n("head_dim") as f64 * fx.config["partial_rotary_factor"].as_f64().unwrap())
+                        as usize,
+                ),
+            ),
+            ("qwen3next.expert_count".to_string(), u(experts)),
+            (
+                "qwen3next.expert_used_count".to_string(),
+                u(n("num_experts_per_tok")),
+            ),
+            (
+                "qwen3next.expert_feed_forward_length".to_string(),
+                u(n("moe_intermediate_size")),
+            ),
+            (
+                "qwen3next.expert_shared_feed_forward_length".to_string(),
+                u(n("shared_expert_intermediate_size")),
+            ),
+            (
+                "tokenizer.ggml.tokens".to_string(),
+                GgufValue::Array(
+                    (0..vocab)
+                        .map(|t| GgufValue::Str(format!("t{t}")))
+                        .collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.eos_token_id".to_string(),
+                u(n("eos_token_id")),
+            ),
+        ];
+        kvs.extend(layer_metadata("qwen3next", gdn, nextn));
+        match fx
+            .config
+            .get("full_attention_interval")
+            .and_then(|v| v.as_u64())
+        {
+            Some(interval) => {
+                for (k, v) in &mut kvs {
+                    if k == "qwen3next.full_attention_interval" {
+                        *v = u(interval as usize);
+                    }
+                }
+            }
+            // Official Qwen and Unsloth `qwen3next` GGUFs omit `qwen3next.full_attention_interval`,
+            // relying on the default interval of 4; drop it when `!nextn` to exercise the default.
+            None if !nextn => {
+                kvs.retain(|(k, _)| k != "qwen3next.full_attention_interval");
+            }
+            None => {}
+        }
+        (kvs, tensors)
+    }
+
+    /// Both published `general.architecture = "qwen3next"` GGUF layouts (split `attn_qkv` +
+    /// `attn_gate` + `ssm_ba`, and official Qwen's legacy `ssm_in` + `ssm_ba`) resolve to
+    /// `qwen3next` and match the HF `qwen3_next` model at every logit and every carried GDN and KV
+    /// state tensor across prefill and decode, with and without a trailing MTP block or
+    /// `qwen3next.attention.recurrent_layers`.
+    #[test]
+    fn qwen3next_gguf_split_and_legacy_ssm_in_equal_the_hf_model() {
+        let fx = fixture();
+        let hf = model_of(&fx.config, &fx.store);
+        let prompt = [3, 17, 40, 8, 25, 9];
+        let (want, want_state) = run_step(&*hf, &fx.store, CAP, &prompt, 0, &[]);
+        let (want_decode, want_decode_state) = run_step(&*hf, &fx.store, CAP, &[5], 6, &want_state);
+        for legacy_ssm_in in [false, true] {
+            for nextn in [false, true] {
+                let (mut kvs, tensors) = qwen3next_gguf_of(&fx, legacy_ssm_in, nextn);
+                if nextn {
+                    kvs.push((
+                        "qwen3next.attention.recurrent_layers".into(),
+                        GgufValue::Array(vec![
+                            GgufValue::Bool(true),
+                            GgufValue::Bool(true),
+                            GgufValue::Bool(true),
+                            GgufValue::Bool(false),
+                            GgufValue::Bool(false),
+                        ]),
+                    ));
+                }
+                let (index, store) = read_back_owned(&kvs, &tensors);
+                let registry = Registry::builtin().unwrap();
+                let raw = RawConfig::Gguf(&index);
+                assert_eq!(registry.resolve(&raw).unwrap().family, FAMILY);
+                let gguf = registry.build(&raw, &store).unwrap();
+                let (got, state) = run_step(&*gguf.model, &store, CAP, &prompt, 0, &[]);
+                close(&got, &want);
+                // Because `qwen3next` GGUF preserves grouped V-head order, every GDN conv/SSM state
+                // and KV cache tensor equals the HF model's state directly.
+                close_all(&state, &want_state);
+                let (got_decode, decode_state) =
+                    run_step(&*gguf.model, &store, CAP, &[5], 6, &state);
+                close(&got_decode, &want_decode);
+                close_all(&decode_state, &want_decode_state);
+            }
+        }
+    }
+
+    /// Serialized `general.architecture = "qwen3next"` GGUFs carrying 3-D `Q4_K` and `Q5_K`
+    /// stacked routed experts (`ffn_{gate,up}_exps.weight`), `Q6_K` `ffn_down_exps.weight` and
+    /// `output.weight`, `Q4_K`/`Q5_K` `token_embd.weight` and GDN/attention projections (both
+    /// split and legacy `ssm_in` forms), and `F16` `ffn_gate_inp_shexp.weight` round-trip through
+    /// `write_gguf` -> `GgufIndex::parse` -> `read_gguf`, keep weights packed without widening,
+    /// and match decoded F32 across prefill and decode.
+    #[test]
+    fn serialized_qwen3next_gguf_with_3d_q4_k_and_q5_k_experts_loads_and_matches_decoded_f32() {
+        use poot_quant::{SourceRole, WeightFormat};
+        use poot_tensor::float::f32_to_f16;
+
+        const GGML_F16: u32 = 1;
+        const GGML_Q4_K: u32 = 12;
+        const GGML_Q5_K: u32 = 13;
+        const GGML_Q6_K: u32 = 14;
+
+        let cfg = json!({
+            "model_type": "qwen3_next",
+            "vocab_size": 32,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "full_attention_interval": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 256,
+            "shared_expert_intermediate_size": 256,
+            "norm_topk_prob": true,
+            "decoder_sparse_step": 1,
+            "mlp_only_layers": [],
+            "tie_word_embeddings": false,
+            "eos_token_id": 31,
+        });
+        let fx = Fixture::bf16(cfg.clone(), hf_shapes(&cfg));
+
+        let tame_kquant = |fmt: WeightFormat, mut bytes: Vec<u8>| -> Vec<u8> {
+            let d = f32_to_f16(0.0002).to_le_bytes();
+            let dmin = f32_to_f16(0.0015).to_le_bytes();
+            match fmt {
+                WeightFormat::Q4_K => {
+                    for blk in bytes.chunks_mut(144) {
+                        blk[0..2].copy_from_slice(&d);
+                        blk[2..4].copy_from_slice(&dmin);
+                    }
+                }
+                WeightFormat::Q5_K => {
+                    for blk in bytes.chunks_mut(176) {
+                        blk[0..2].copy_from_slice(&d);
+                        blk[2..4].copy_from_slice(&dmin);
+                    }
+                }
+                WeightFormat::Q6_K => {
+                    for blk in bytes.chunks_mut(210) {
+                        blk[208..210].copy_from_slice(&d);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            bytes
+        };
+
+        for (label, legacy_ssm_in, main_fmt, main_ggml) in [
+            ("q4_k_split", false, WeightFormat::Q4_K, GGML_Q4_K),
+            ("q4_k_legacy", true, WeightFormat::Q4_K, GGML_Q4_K),
+            ("q5_k_split", false, WeightFormat::Q5_K, GGML_Q5_K),
+            ("q5_k_legacy", true, WeightFormat::Q5_K, GGML_Q5_K),
+        ] {
+            let (kvs, f32_tensors) = qwen3next_gguf_of(&fx, legacy_ssm_in, false);
+            let (_, dense_store) = read_back_owned(&kvs, &f32_tensors);
+            let mut raw_tensors: Vec<GgufTensor> = Vec::new();
+            let mut seed = 500u64;
+            for (key, entry) in dense_store.iter() {
+                let s = key.as_str();
+                let shape = entry.shape();
+                let dims: Vec<u64> = shape.iter().rev().map(|&d| d as u64).collect();
+                if s.ends_with("_exps.weight") {
+                    let (experts, out_d, in_d) = (shape[0], shape[1], shape[2]);
+                    let (fmt, ggml_ty) = if s.contains("down_exps") {
+                        (WeightFormat::Q6_K, GGML_Q6_K)
+                    } else {
+                        (main_fmt, main_ggml)
+                    };
+                    let mut stacked = Vec::new();
+                    for _ in 0..experts {
+                        seed += 1;
+                        let payload = poot_quant::test_support::packed::random_payload(
+                            fmt,
+                            [out_d, in_d],
+                            seed,
+                        );
+                        stacked.extend_from_slice(&tame_kquant(
+                            fmt,
+                            payload.bytes(SourceRole::Blocks).to_vec(),
+                        ));
+                    }
+                    raw_tensors.push((s.to_string(), dims, ggml_ty, stacked));
+                } else if s.ends_with("ffn_gate_inp_shexp.weight") {
+                    let f16_bytes: Vec<u8> = values(entry)
+                        .into_iter()
+                        .flat_map(|v| f32_to_f16(v).to_le_bytes())
+                        .collect();
+                    raw_tensors.push((s.to_string(), dims, GGML_F16, f16_bytes));
+                } else if shape.len() == 2
+                    && shape[1].is_multiple_of(256)
+                    && !s.ends_with("ffn_gate_inp.weight")
+                    && !s.ends_with("conv1d.weight")
+                {
+                    let (fmt, ggml_ty) = if s == "output.weight" || s.contains("down_shexp") {
+                        (WeightFormat::Q6_K, GGML_Q6_K)
+                    } else {
+                        (main_fmt, main_ggml)
+                    };
+                    seed += 1;
+                    let payload = poot_quant::test_support::packed::random_payload(
+                        fmt,
+                        [shape[0], shape[1]],
+                        seed,
+                    );
+                    raw_tensors.push((
+                        s.to_string(),
+                        dims,
+                        ggml_ty,
+                        tame_kquant(fmt, payload.bytes(SourceRole::Blocks).to_vec()),
+                    ));
+                } else {
+                    let bytes: Vec<u8> = values(entry)
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect();
+                    raw_tensors.push((s.to_string(), dims, GGML_F32, bytes));
+                }
+            }
+            let (parsed_idx, loaded_store) = read_back_owned(&kvs, &raw_tensors);
+            let raw = RawConfig::Gguf(&parsed_idx);
+            let packed_model = built(&ENTRY, &raw, &loaded_store);
+            let packed_count = packed_model
+                .weights()
+                .iter()
+                .filter(|(_, _, h)| matches!(h.format, HandleFormat::Packed(_)))
+                .count();
+            assert!(
+                packed_count >= 12,
+                "{label}: expected packed experts + projections, got {packed_count}"
+            );
+            let ref_store = decoded(&loaded_store);
+            let ref_model = built(&ENTRY, &raw, &ref_store);
+            let (got, state) = run_step(&*packed_model, &loaded_store, CAP, &[1, 7, 13], 0, &[]);
+            let (want, want_state) = run_step(&*ref_model, &ref_store, CAP, &[1, 7, 13], 0, &[]);
+            close(&got, &want);
+            close_all(&state, &want_state);
+            let (got_dec, _) = run_step(&*packed_model, &loaded_store, CAP, &[4], 3, &state);
+            let (want_dec, _) = run_step(&*ref_model, &ref_store, CAP, &[4], 3, &want_state);
+            close(&got_dec, &want_dec);
+        }
+    }
+
+    /// Real-dimension `Qwen3-Next-80B-A3B` (`width = 2048`, `512` routed experts top-`10`,
+    /// `moe_intermediate_size = 512`, `shared_expert_intermediate_size = 512`, GDN `16/32` heads
+    /// `hd = 128`, gated GQA `16/2` heads `hd = 256` `rotary = 64`) compiles cleanly to PTX over
+    /// packed `Q4_K` + `Q6_K` and `Q5_K` + `Q6_K` weights across decode and prefill.
+    #[test]
+    fn qwen3_next_80b_a3b_q4_k_m_and_q5_k_m_real_dims_compile_on_ptx_real_dims() {
+        use poot_graph_plan::{
+            CompileLimits, CompileOptions, Target, WeightFormats, bind_packed_weights,
+        };
+        use poot_quant::weights::WeightEntry;
+        use poot_quant::{PackedPayload, PackedWeight, SourceRole, StoredBytes, WeightFormat};
+        use poot_target::Backend;
+
+        let cfg = json!({
+            "model_type": "qwen3_next",
+            "vocab_size": 1024,
+            "hidden_size": 2048,
+            "intermediate_size": 5120,
+            "num_hidden_layers": 2,
+            "full_attention_interval": 2,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 262144,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "norm_topk_prob": true,
+            "decoder_sparse_step": 1,
+            "mlp_only_layers": [],
+            "tie_word_embeddings": false,
+            "eos_token_id": 1023,
+        });
+        let base_fx = Fixture::zeroed_bf16(cfg.clone(), hf_shapes(&cfg));
+        let ptx = Target::Gpu {
+            backend: Backend::Nvptx,
+            caps: poot_test_util::device_caps::default_caps_for(Backend::Nvptx),
+        };
+        let options = CompileOptions::new(CompileLimits::STANDARD)
+            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
+
+        let zero_packed = |fmt: WeightFormat, shape: [usize; 2]| -> WeightEntry {
+            let weight = PackedWeight::try_new(fmt, shape).unwrap();
+            let bytes = StoredBytes::from(vec![0u8; weight.source_bytes(SourceRole::Blocks)]);
+            WeightEntry::Packed(Arc::new(
+                PackedPayload::try_new(weight, [(SourceRole::Blocks, bytes)]).unwrap(),
+            ))
+        };
+
+        for main_fmt in [WeightFormat::Q4_K, WeightFormat::Q5_K] {
+            let embed_entry = zero_packed(main_fmt, [1024, 2048]);
+            let head_entry = zero_packed(WeightFormat::Q6_K, [1024, 2048]);
+            let gate_up_exp = zero_packed(main_fmt, [512, 2048]);
+            let down_exp = zero_packed(WeightFormat::Q6_K, [2048, 512]);
+            let mut builder = WeightStore::builder();
+            for (key, entry) in base_fx.store.iter() {
+                let s = key.as_str();
+                let replaced = if s == "model.embed_tokens.weight" {
+                    embed_entry.clone()
+                } else if s == "lm_head.weight" {
+                    head_entry.clone()
+                } else if s.contains(".mlp.experts.")
+                    && (s.ends_with(".gate_proj.weight") || s.ends_with(".up_proj.weight"))
+                {
+                    gate_up_exp.clone()
+                } else if s.contains(".mlp.experts.") && s.ends_with(".down_proj.weight") {
+                    down_exp.clone()
+                } else {
+                    entry.clone()
+                };
+                builder.insert(key.clone(), replaced).unwrap();
+            }
+            let store = builder.build();
+            let model = model_of(&cfg, &store);
+            let formats = WeightFormats::from_weight_map(model.weights());
+            for tokens in [1usize, 64] {
+                let g = model
+                    .trace(
+                        &StepSpec::step(step_shape(tokens, 256, LogitRows::Last)),
+                        poot_graph_ir::TraceLimits::for_tests(),
+                    )
+                    .unwrap();
+                let bound = bind_packed_weights(&g, &formats).unwrap();
+                let staged =
+                    poot_graph_plan::test_support::compile_single(&bound, ptx, &options).unwrap();
+                assert!(staged.stages().count() >= 1);
+            }
+        }
     }
 }

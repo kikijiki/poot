@@ -57,12 +57,19 @@ pub(crate) struct GdnWeightConvention {
 }
 
 /// The input projections: one per quantity (with optional shared-input merges a GGUF converter
-/// writes when converting unquantized weights), or the two per-key-head fused ones of HF
-/// `qwen3_next`.
+/// writes when converting unquantized weights), the `qwen3next` GGUF spelling (`ssm_ba` grouped per
+/// key head alongside either split `attn_qkv` + `attn_gate` or legacy fused `ssm_in`), or the two
+/// per-key-head fused ones of HF `qwen3_next`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GdnProjections {
     Fused {
         qkvz: &'static str,
+        ba: &'static str,
+    },
+    Qwen3NextGguf {
+        qkv: &'static str,
+        z: &'static str,
+        legacy_qkvz: &'static str,
         ba: &'static str,
     },
     Split {
@@ -103,6 +110,29 @@ impl GdnTable {
         alpha: ".linear_attn.in_proj_a",
         beta_alpha: None,
     });
+
+    /// llama.cpp's `qwen3next`: keeps grouped value-head order (unlike the reordered `qwen35`,
+    /// `qwen35moe` and `qwen4exp` converters), folds `+ 1` into the surrounding norms, stores
+    /// `-exp(A_log)` in `ssm_a` and grouped `[b | a]` in `ssm_ba`, and writes either split
+    /// `attn_qkv` + `attn_gate` or legacy fused `ssm_in`.
+    pub(crate) const GGUF_QWEN3NEXT: Self = Self {
+        projections: GdnProjections::Qwen3NextGguf {
+            qkv: ".attn_qkv",
+            z: ".attn_gate",
+            legacy_qkvz: ".ssm_in",
+            ba: ".ssm_ba",
+        },
+        out: ".ssm_out",
+        dt_bias: ".ssm_dt.bias",
+        conv: ".ssm_conv1d.weight",
+        a: ".ssm_a",
+        norm: ".ssm_norm.weight",
+        convention: GdnWeightConvention {
+            norm_fold: NormFold::Folded,
+            head_order: GdnHeadOrder::Grouped,
+            decay_sign: DecaySign::Stored,
+        },
+    };
 
     /// llama.cpp's `qwen35`, `qwen35moe` and `qwen4exp`. Unquantized sources merge `(attn_qkv,
     /// attn_gate)` into `attn_qkv_gate` and `(ssm_beta, ssm_alpha)` into `ssm_beta_alpha` along the
@@ -161,8 +191,10 @@ impl GdnTable {
             norm,
             self.convention.head_order,
         )?;
-        if matches!(self.projections, GdnProjections::Fused { .. }) {
-            params = params.with_fused_projections();
+        match self.projections {
+            GdnProjections::Fused { .. } => params = params.with_fused_projections(),
+            GdnProjections::Qwen3NextGguf { .. } => params = params.with_fused_ba(),
+            GdnProjections::Split { .. } => {}
         }
         if self.convention.decay_sign == DecaySign::NegExp {
             params = params.with_log_decay();
@@ -228,6 +260,22 @@ impl GdnTable {
         match self.projections {
             GdnProjections::Fused { qkvz, ba } => {
                 put(map, GdnRole::Qkvz, linear(&key(qkvz)))?;
+                put(map, GdnRole::Ba, linear(&key(ba)))?;
+            }
+            GdnProjections::Qwen3NextGguf {
+                qkv,
+                z,
+                legacy_qkvz,
+                ba,
+            } => {
+                let legacy_key = linear(&key(legacy_qkvz));
+                let qkv_key = linear(&key(qkv));
+                if store.contains(&legacy_key) && !store.contains(&qkv_key) {
+                    put(map, GdnRole::Qkvz, legacy_key)?;
+                } else {
+                    put(map, GdnRole::Qkv, qkv_key)?;
+                    put(map, GdnRole::Z, linear(&key(z)))?;
+                }
                 put(map, GdnRole::Ba, linear(&key(ba)))?;
             }
             GdnProjections::Split {
@@ -459,6 +507,64 @@ pub(crate) mod converter {
         put(gguf("ssm_out.weight"), vec![w, value_dim], reordered);
     }
 
+    /// Writes the GGUF tensors of one `qwen3next` GDN layer (`conversion/qwen.py`): value heads
+    /// remain grouped by key head, `A_log` becomes `-exp(A_log)` (`ssm_a`), `in_proj_ba` becomes
+    /// `ssm_ba.weight`, and `in_proj_qkvz` is either split per key head into
+    /// `(attn_qkv.weight, attn_gate.weight)` or kept fused as legacy `ssm_in.weight`.
+    pub(crate) fn write_qwen3next_layer(
+        d: LayerDims,
+        legacy_ssm_in: bool,
+        hf: &dyn Fn(&str) -> Vec<f32>,
+        gguf: &dyn Fn(&str) -> String,
+        put: &mut dyn FnMut(String, Vec<usize>, Vec<f32>),
+    ) {
+        let LayerDims {
+            width: w,
+            key_heads: hk,
+            value_heads: hv,
+            head_dim: hd,
+            kernel,
+        } = d;
+        let (rep, key_dim, value_dim) = (d.rep(), d.key_dim(), d.value_dim());
+        let conv = 2 * key_dim + value_dim;
+        let qkvz = hf("in_proj_qkvz.weight");
+        if legacy_ssm_in {
+            put(gguf("ssm_in.weight"), vec![conv + value_dim, w], qkvz);
+        } else {
+            let block = 2 * hd + 2 * rep * hd;
+            let rows = |g: usize, from: usize, len: usize| {
+                qkvz[(g * block + from) * w..(g * block + from + len) * w].to_vec()
+            };
+            let q: Vec<f32> = (0..hk).flat_map(|g| rows(g, 0, hd)).collect();
+            let k: Vec<f32> = (0..hk).flat_map(|g| rows(g, hd, hd)).collect();
+            let v: Vec<f32> = (0..hk).flat_map(|g| rows(g, 2 * hd, rep * hd)).collect();
+            let z: Vec<f32> = (0..hk)
+                .flat_map(|g| rows(g, 2 * hd + rep * hd, rep * hd))
+                .collect();
+            put(gguf("attn_qkv.weight"), vec![conv, w], [q, k, v].concat());
+            put(gguf("attn_gate.weight"), vec![value_dim, w], z);
+        }
+        put(
+            gguf("ssm_ba.weight"),
+            vec![2 * hv, w],
+            hf("in_proj_ba.weight"),
+        );
+        put(gguf("ssm_dt.bias"), vec![hv], hf("dt_bias"));
+        let a: Vec<f32> = hf("A_log").iter().map(|a| -a.exp()).collect();
+        put(gguf("ssm_a"), vec![hv], a);
+        put(
+            gguf("ssm_conv1d.weight"),
+            vec![conv, kernel],
+            hf("conv1d.weight"),
+        );
+        put(gguf("ssm_norm.weight"), vec![hd], hf("norm.weight"));
+        put(
+            gguf("ssm_out.weight"),
+            vec![w, value_dim],
+            hf("out_proj.weight"),
+        );
+    }
+
     /// The multi-token-prediction block a GGUF appends after block `layer`: an attention layer's
     /// norms plus its own projection and norms. None are read.
     pub(crate) fn write_nextn_block(
@@ -609,7 +715,9 @@ mod tests {
             "ssm_alpha.weight",
         ];
         let gguf_merged = ["attn_qkv_gate.weight", "ssm_beta_alpha.weight"];
-        let cases: [(&str, &GdnTable, &str, BTreeSet<String>); 5] = [
+        let qwen3next_split = ["attn_qkv.weight", "attn_gate.weight", "ssm_ba.weight"];
+        let qwen3next_legacy = ["ssm_in.weight", "ssm_ba.weight"];
+        let cases: [(&str, &GdnTable, &str, BTreeSet<String>); 7] = [
             (
                 "qwen3next HF",
                 &GdnTable::HF_FUSED,
@@ -636,7 +744,7 @@ mod tests {
                 layer_keys("model.layers.", &hf_split, &hf_rest),
             ),
             (
-                "qwen35, qwen3next and qwen4exp split GGUF",
+                "qwen35, qwen35moe and qwen4exp split GGUF",
                 &GdnTable::GGUF,
                 "blk.",
                 layer_keys("blk.", &gguf_projections, &gguf_rest),
@@ -647,6 +755,18 @@ mod tests {
                 "blk.",
                 layer_keys("blk.", &gguf_merged, &gguf_rest),
             ),
+            (
+                "qwen3next split GGUF",
+                &GdnTable::GGUF_QWEN3NEXT,
+                "blk.",
+                layer_keys("blk.", &qwen3next_split, &gguf_rest),
+            ),
+            (
+                "qwen3next legacy ssm_in GGUF",
+                &GdnTable::GGUF_QWEN3NEXT,
+                "blk.",
+                layer_keys("blk.", &qwen3next_legacy, &gguf_rest),
+            ),
         ];
         for (name, table, prefix, keys) in cases {
             assert_eq!(mapped(table, prefix, &keys).unwrap(), keys, "{name}");
@@ -655,7 +775,11 @@ mod tests {
             } else {
                 let d = keys
                     .iter()
-                    .find(|key| key.contains("ssm_beta") || key.contains("in_proj_b."))
+                    .find(|key| {
+                        key.contains("ssm_beta")
+                            || key.contains("ssm_ba.")
+                            || key.contains("in_proj_b.")
+                    })
                     .or_else(|| keys.iter().next())
                     .unwrap()
                     .as_str();
@@ -695,7 +819,15 @@ mod tests {
                 decay_sign: DecaySign::Stored,
             }
         );
-        // The traced parameters follow the convention: only the fused HF table fuses projections.
+        assert_eq!(
+            GdnTable::GGUF_QWEN3NEXT.convention,
+            GdnWeightConvention {
+                norm_fold: NormFold::Folded,
+                head_order: GdnHeadOrder::Grouped,
+                decay_sign: DecaySign::Stored,
+            }
+        );
+        // The traced parameters follow the convention: HF fuses qkvz and ba, qwen3next GGUF fuses ba.
         let norm = NormParams::new(1e-6).unwrap();
         let params = |table: &GdnTable| table.params(2, 4, 8, 4, norm).unwrap();
         let mut hf = GdnParams::new(2, 4, 8, 4, norm, GdnHeadOrder::Grouped).unwrap();
@@ -705,6 +837,12 @@ mod tests {
         assert_eq!(
             params(&GdnTable::GGUF),
             GdnParams::new(2, 4, 8, 4, norm, GdnHeadOrder::Tiled).unwrap()
+        );
+        assert_eq!(
+            params(&GdnTable::GGUF_QWEN3NEXT),
+            GdnParams::new(2, 4, 8, 4, norm, GdnHeadOrder::Grouped)
+                .unwrap()
+                .with_fused_ba()
         );
     }
 
