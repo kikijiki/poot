@@ -116,6 +116,38 @@ pub(crate) fn kernel_symbol_matches(discovered: &str, requested: &str) -> bool {
         || requested.strip_suffix(".kd") == Some(discovered)
 }
 
+/// Hardware VGPR allocation granularity encoded in the granulated workitem VGPR count of an AMDHSA
+/// kernel descriptor: `8` on wave32 and on unified architectural+accumulator VGPR CDNA2/CDNA3/CDNA4 ISAs
+/// (`gfx90a`, `gfx94*`, `gfx95*`), `4` on older wave64 ISAs.
+pub(crate) fn kd_vgpr_granule(isa_name: &str, wavefront: u32) -> u32 {
+    if wavefront == 32 {
+        return 8;
+    }
+    let unified_agpr = poot_target::AmdArch::from_isa_name(isa_name, wavefront).is_ok_and(|arch| {
+        let mcpu = arch.mcpu();
+        mcpu == "gfx90a" || mcpu.starts_with("gfx94") || mcpu.starts_with("gfx95")
+    });
+    if unified_agpr { 8 } else { 4 }
+}
+
+#[cfg(test)]
+mod vgpr_granule_tests {
+    use super::kd_vgpr_granule;
+
+    #[test]
+    fn kd_vgpr_granule_matches_amdgpu_isa_rules() {
+        assert_eq!(kd_vgpr_granule("amdgcn-amd-amdhsa--gfx1151", 32), 8);
+        assert_eq!(kd_vgpr_granule("amdgcn-amd-amdhsa--gfx942", 64), 8);
+        assert_eq!(
+            kd_vgpr_granule("amdgcn-amd-amdhsa--gfx90a:sramecc+:xnack-", 64),
+            8
+        );
+        assert_eq!(kd_vgpr_granule("amdgcn-amd-amdhsa--gfx950", 64), 8);
+        assert_eq!(kd_vgpr_granule("amdgcn-amd-amdhsa--gfx908", 64), 4);
+        assert_eq!(kd_vgpr_granule("amdgcn-amd-amdhsa--gfx906", 64), 4);
+    }
+}
+
 /// A loaded HSACO + the kernel handle needed to dispatch it. The executable owns the runtime-allocated
 /// kernel_object handle and the loaded code object; drop destroys the executable, unless a timed-out
 /// wait on the creating runtime means a hung packet may still run its code.
@@ -494,8 +526,8 @@ impl RocmContext {
             private_segment_size,
         );
         // 8. Read allocated VGPRs from the selected kernel's `.kd` descriptor (compute_pgm_rsrc1
-        // at offset +48, bits 0..=5 = GRANULATED_WORKITEM_VGPR_COUNT; granule is 8 on wave32 and 4
-        // on wave64 per AMDHSAKernelDescriptor.h).
+        // at offset +48, bits 0..=5 = GRANULATED_WORKITEM_VGPR_COUNT; granule is 8 on wave32 and on
+        // unified-AGPR CDNA2/3/4 ISAs, and 4 on older wave64 ISAs).
         let vgpr_count = kd_offsets
             .iter()
             .find(|(name, _)| kernel_symbol_matches(name, &sym_name))
@@ -505,7 +537,7 @@ impl RocmContext {
                 let bytes: [u8; 4] = patched.get(rsrc1_off..rsrc1_off + 4)?.try_into().ok()?;
                 let rsrc1 = u32::from_le_bytes(bytes);
                 let granulated = rsrc1 & 0x3f;
-                let granule = if self.wavefront == 32 { 8 } else { 4 };
+                let granule = kd_vgpr_granule(&self.isa_name, self.wavefront);
                 Some((granulated + 1) * granule)
             });
         // 9. Transfer the executable to the module. Dropping `construction` destroys the reader; the

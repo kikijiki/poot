@@ -7,8 +7,8 @@
 
 use poot_graph_ir::FragmentDtype;
 use poot_kernel_ir::{
-    BinOp, Body, COLLECTIVE_LANES, FragmentMajor, FragmentRole, FragmentTy, Local, MathOp, Place,
-    Rvalue, Statement, Ty, Unrolling, WmmaDtype, WmmaMat, WmmaShape,
+    BinOp, Body, FragmentMajor, FragmentRole, FragmentTy, Local, MathOp, Place, Rvalue, Statement,
+    Ty, Unrolling, WmmaDtype, WmmaMat, WmmaShape,
 };
 use poot_target::{FragmentLayout, LaneMap, RoundingConversions};
 
@@ -78,8 +78,9 @@ impl StateAcc {
                 })
             })
             .collect();
-        let wave = uc(c, BinOp::Div, lane, COLLECTIVE_LANES as usize);
-        let in_wave = uc(c, BinOp::Rem, lane, COLLECTIVE_LANES as usize);
+        let subgroup = layout.subgroup_lanes() as usize;
+        let wave = uc(c, BinOp::Div, lane, subgroup);
+        let in_wave = uc(c, BinOp::Rem, lane, subgroup);
         let wave_row = uc(c, BinOp::Div, wave, WAVES_N);
         let wave_col = uc(c, BinOp::Rem, wave, WAVES_N);
         let row_origin = uc(c, BinOp::Mul, wave_row, s_rows * FRAG_EDGE);
@@ -87,6 +88,10 @@ impl StateAcc {
         let (half_or_group, col_or_tid) = match layout {
             FragmentLayout::Declared(LaneMap::NvptxM16N8K16) => {
                 (uc(c, BinOp::Div, in_wave, 4), uc(c, BinOp::Rem, in_wave, 4))
+            }
+            FragmentLayout::Declared(LaneMap::CdnaMfma) => {
+                let group = uc(c, BinOp::Div, in_wave, 16);
+                (uc(c, BinOp::Mul, group, 4), uc(c, BinOp::Rem, in_wave, 16))
             }
             FragmentLayout::Declared(LaneMap::Rdna3) | FragmentLayout::Opaque => (
                 uc(c, BinOp::Div, in_wave, 16),
@@ -174,12 +179,18 @@ impl StateAcc {
                     }
                 }
             }
-            FragmentLayout::Declared(LaneMap::Rdna3) => {
+            FragmentLayout::Declared(LaneMap::Rdna3 | LaneMap::CdnaMfma) => {
+                let elems = self.layout.accumulator_elements() as usize;
+                let row_step = if self.layout == FragmentLayout::Declared(LaneMap::CdnaMfma) {
+                    1
+                } else {
+                    2
+                };
                 let r_base = ubin(c, BinOp::Add, self.row_origin, self.half_or_group);
                 let c_base = ubin(c, BinOp::Add, self.col_origin, self.col_or_tid);
                 for fi in 0..self.s_rows {
-                    for ev in 0..8usize {
-                        let dr = uc(c, BinOp::Add, r_base, fi * FRAG_EDGE + 2 * ev);
+                    for ev in 0..elems {
+                        let dr = uc(c, BinOp::Add, r_base, fi * FRAG_EDGE + row_step * ev);
                         let dr_ok = c.bin(Ty::Bool, BinOp::Lt, local_op(dr), cu(dim));
                         for fj in 0..self.s_cols {
                             let frag = self.frags[fi * self.s_cols + fj];
@@ -294,12 +305,18 @@ impl StateAcc {
                     }
                 }
             }
-            FragmentLayout::Declared(LaneMap::Rdna3) => {
+            FragmentLayout::Declared(LaneMap::Rdna3 | LaneMap::CdnaMfma) => {
+                let elems = self.layout.accumulator_elements() as usize;
+                let row_step = if self.layout == FragmentLayout::Declared(LaneMap::CdnaMfma) {
+                    1
+                } else {
+                    2
+                };
                 let r_base = ubin(c, BinOp::Add, self.row_origin, self.half_or_group);
                 let c_base = ubin(c, BinOp::Add, self.col_origin, self.col_or_tid);
                 for fi in 0..self.s_rows {
-                    for ev in 0..8usize {
-                        let dr = uc(c, BinOp::Add, r_base, fi * FRAG_EDGE + 2 * ev);
+                    for ev in 0..elems {
+                        let dr = uc(c, BinOp::Add, r_base, fi * FRAG_EDGE + row_step * ev);
                         for fj in 0..self.s_cols {
                             let frag = self.frags[fi * self.s_cols + fj];
                             let dc = uc(c, BinOp::Add, c_base, fj * FRAG_EDGE);
@@ -362,8 +379,9 @@ impl StateAcc {
         let shape = WmmaShape::M16N16K16;
         match self.layout {
             FragmentLayout::Declared(_) => {
+                let elems = self.layout.accumulator_elements() as u8;
                 for &frag in &self.frags {
-                    for ev in 0..8u8 {
+                    for ev in 0..elems {
                         c.emit(|e| {
                             let cur = e.fresh(Ty::F32, false);
                             e.push(Statement::WmmaElemRead {

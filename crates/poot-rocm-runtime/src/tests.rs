@@ -2178,6 +2178,7 @@ fn device_caps_matches_a_direct_hsa_query() {
     // gfx11 (this box's gfx1151) has declared bf16 and f16 WMMA fragments across 32 lanes; any other part
     // reports none until a lane map and a lowering exist.
     let gfx11 = isa.contains("gfx11");
+    let gfx942 = isa.contains("gfx942");
     let units = caps
         .matrix_units
         .known()
@@ -2196,6 +2197,21 @@ fn device_caps_matches_a_direct_hsa_query() {
                     && c.subgroup == 32
                     && c.shape == poot_target::FragmentShape::M16N16K16),
             "{isa}: the RDNA3 lane map is declared: {units:?}"
+        );
+    } else if gfx942 {
+        use poot_target::{FragmentDtype, FragmentLayout, LaneMap};
+        assert_eq!(
+            units.iter().map(|c| c.dtype).collect::<Vec<_>>(),
+            [FragmentDtype::Bf16, FragmentDtype::F16],
+            "{isa}: gfx942 has bf16 and f16 MFMA fragments"
+        );
+        assert!(
+            units
+                .iter()
+                .all(|c| c.layout == FragmentLayout::Declared(LaneMap::CdnaMfma)
+                    && c.subgroup == 64
+                    && c.shape == poot_target::FragmentShape::M16N16K16),
+            "{isa}: the CDNA3 MFMA lane map is declared: {units:?}"
         );
     } else {
         assert!(

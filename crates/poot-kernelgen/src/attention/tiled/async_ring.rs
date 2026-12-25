@@ -209,19 +209,10 @@ pub(super) fn emit_publish_row_reduce(
             .map(|v| v.expect("at least one score column per row owner"))
             .collect();
         let reduced = butterfly_reduce(e, &vals, wave_owners, reduce_op);
-        let wave = un(
-            e,
-            BinOp::Div,
-            walk.lane,
-            poot_kernel_ir::COLLECTIVE_LANES as usize,
-        );
+        let subgroup = walk.layout.score.micro.owner_lanes();
+        let wave = un(e, BinOp::Div, walk.lane, subgroup);
         let wave_col = un(e, BinOp::Rem, wave, waves_n);
-        let in_wave = un(
-            e,
-            BinOp::Rem,
-            walk.lane,
-            poot_kernel_ir::COLLECTIVE_LANES as usize,
-        );
+        let in_wave = un(e, BinOp::Rem, walk.lane, subgroup);
         let in_row = un(e, BinOp::Rem, in_wave, wave_owners);
         let is_leader = bin(e, Ty::Bool, BinOp::Eq, op(in_row), cu(0));
         (row_coords, reduced, wave_col, is_leader)

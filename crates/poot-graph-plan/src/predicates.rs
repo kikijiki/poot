@@ -1023,8 +1023,8 @@ fn attention_fragment_config(
     };
     let config = *caps.matrix_units.known()?.config(dtype)?;
     (config.shape == poot_target::FragmentShape::M16N16K16
-        && config.subgroup == poot_kernel_ir::COLLECTIVE_LANES)
-        .then_some(config)
+        && config.subgroup == config.layout.subgroup_lanes())
+    .then_some(config)
 }
 
 /// The wave grids `waves` waves form over a `rows x cols` tile whose share is whole 16x16 fragments.
@@ -1112,8 +1112,7 @@ fn attention_micros(
                 return Vec::new();
             };
             let fragments = (score.rows * score.cols + out.rows * out.cols) as usize;
-            let accumulators =
-                fragments * poot_kernel_ir::accumulator_map::ELEMENTS_PER_LANE as usize;
+            let accumulators = fragments * config.layout.accumulator_elements() as usize;
             let held_q = match q {
                 poot_kernelgen::QOperand::Staged => 0,
                 poot_kernelgen::QOperand::Held => {

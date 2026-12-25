@@ -175,7 +175,31 @@ fn declared_attention_precision_matches_the_oracle_on_rocm() {
     let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
         return;
     };
-    let t = device.target();
+    let raw_target = device.target();
+    // The 160-row (`row_groups = 160` at `br = 4`) fixture was sized for <= 160 CUs (`gfx1151` has 40 CUs);
+    // on larger parts like MI300X (`gfx942`, 304 CUs), clamp the fixture's CU count to 160 so `fills` admits
+    // the 160-row fragment tiling, while `fragment_matmul_and_prefill_attention_route_to_matrix_core_and_match_oracle_on_rocm`
+    // below tests unadjusted 304-CU fragment attention directly on `device.target()`.
+    let t = match raw_target {
+        poot_graph_plan::Target::Gpu { backend, mut caps } => {
+            if let poot_target::Queried::Known(cu) = caps.compute_units
+                && cu > 160
+            {
+                caps.compute_units = poot_target::Queried::Known(160);
+            }
+            poot_graph_plan::Target::Gpu { backend, caps }
+        }
+        other => other,
+    };
+    let expected_lane_map = match &t {
+        poot_graph_plan::Target::Gpu {
+            backend: poot_target::Backend::AmdGcn(arch),
+            ..
+        } if arch.tensor_core == poot_target::AmdTensorCore::CdnaMfma => {
+            poot_target::LaneMap::CdnaMfma
+        }
+        _ => poot_target::LaneMap::Rdna3,
+    };
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
     // The 160-row fixture must run on the matrix unit, not the register tiles, in both fragment dtypes, with its Q
     // fragments held in registers across the key loop (POOT-1447): the parity below checks that body.
@@ -190,12 +214,12 @@ fn declared_attention_precision_matches_the_oracle_on_rocm() {
             matches!(
                 micro,
                 poot_kernelgen::AttentionMicro::Fragment {
-                    layout: poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3),
+                    layout: poot_target::FragmentLayout::Declared(map),
                     q: poot_kernelgen::QOperand::Held,
                     ..
-                }
+                } if map == expected_lane_map
             ),
-            "{micro:?}"
+            "expected Declared({expected_lane_map:?}) Held Q, got {micro:?}"
         );
     }
     for precision in [
@@ -598,4 +622,341 @@ fn long_f16_gqa_split_kv_decode_matches_the_oracle_on_rocm() {
         t,
     )
     .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// POOT-127: on any matrix-core ROCm agent (`gfx1151` `AmdTensorCore::Rdna3Wmma` -> `LaneMap::Rdna3`,
+/// `gfx942` `AmdTensorCore::CdnaMfma` -> `LaneMap::CdnaMfma`), BF16 and F16 matmul graphs (both aligned
+/// `[128, 256] x [384, 256]^T` and ragged `[67, 160] x [195, 160]^T`) and an unadjusted-caps 384-group
+/// (`hq = 32, hkv = 8, lq = 384, dk = dv = 128`) causal prefill attention graph route through
+/// `Schedule::FragmentTiled` / `AttentionMicro::Fragment` with the device's declared `LaneMap` and match
+/// the CPU rounded-operand F32 oracle within the compiled program's Tier-2 numerics class.
+#[test]
+fn fragment_matmul_and_prefill_attention_route_to_matrix_core_and_match_oracle_on_rocm() {
+    use poot_eval::test_support::StepFixture;
+    use poot_executor_parity::{
+        Fixture, Policy, assert_within_class, run_outputs_under, staged_under,
+    };
+    use poot_graph_ir::{
+        Atom, AttentionAttrs, Builder, FragmentDtype, MatmulPrecision, OpKind, OperandPrecision,
+        Slot, TensorType,
+    };
+    use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Target};
+    use poot_kernelgen::{
+        AttentionMicro, AttentionSchedule, ContractionSpec, KernelRequest, Schedule,
+    };
+    use poot_quant::StoredBytes;
+    use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
+    use poot_target::{AmdTensorCore, Backend, FragmentLayout, LaneMap};
+    use poot_tensor::float::{f32_to_bf16, f32_to_f16};
+    use poot_tensor::{DType, HostTensor};
+
+    let store_from_tensors = |entries: Vec<(&str, HostTensor)>| -> WeightStore {
+        let mut sb = WeightStore::builder();
+        for (name, tensor) in entries {
+            let dense = DenseWeight::try_new(
+                tensor.dtype(),
+                tensor.shape().to_vec(),
+                StoredBytes::from(tensor.view().bytes().to_vec()),
+            )
+            .unwrap();
+            sb.insert(name, WeightEntry::Dense(dense)).unwrap();
+        }
+        sb.build()
+    };
+
+    let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
+        return;
+    };
+    let t = device.target();
+    let Target::Gpu {
+        backend: Backend::AmdGcn(arch),
+        ..
+    } = t
+    else {
+        panic!("ROCm device must report Backend::AmdGcn, got {t:?}");
+    };
+    let expected_map = match arch.tensor_core {
+        AmdTensorCore::Rdna3Wmma => LaneMap::Rdna3,
+        AmdTensorCore::CdnaMfma => LaneMap::CdnaMfma,
+        AmdTensorCore::None => {
+            eprintln!(
+                "POOT-SKIP fragment_matmul_and_prefill_attention: {arch:?} has no matrix unit"
+            );
+            return;
+        }
+    };
+    let mut engine = Engine::new(device);
+
+    let make_f32_vals = |len: usize, mut s: u64, scale: f32| -> Vec<f32> {
+        s |= 1;
+        (0..len)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * scale
+            })
+            .collect()
+    };
+
+    for (dtype, weight_dt) in [
+        (FragmentDtype::Bf16, DType::BF16),
+        (FragmentDtype::F16, DType::F16),
+    ] {
+        for (label, m, k, n) in [
+            ("aligned_128x256x384", 128usize, 256usize, 384usize),
+            ("ragged_67x160x195", 67, 160, 195),
+        ] {
+            let x_vals_0 = make_f32_vals(m * k, 0x1270_0001 ^ (m as u64), 2.0);
+            let x_vals_1 = make_f32_vals(m * k, 0x1270_1001 ^ (m as u64), 2.0);
+            let w_f32 = make_f32_vals(n * k, 0x1270_0002 ^ (n as u64), 2.0);
+            let w_tensor = match weight_dt {
+                DType::BF16 => {
+                    let bits: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+                    HostTensor::bf16(vec![n, k], bits)
+                }
+                DType::F16 => {
+                    let bits: Vec<u16> = w_f32.iter().map(|&v| f32_to_f16(v)).collect();
+                    HostTensor::f16(vec![n, k], bits)
+                }
+                _ => unreachable!(),
+            };
+            let store = store_from_tensors(vec![("w", w_tensor.clone())]);
+
+            let b = Builder::for_tests();
+            let x = b
+                .slot_named(Slot::Activation, "x", TensorType::f32(vec![m, k]))
+                .unwrap();
+            let w = b
+                .constant("w", TensorType::new(vec![n, k], weight_dt))
+                .unwrap();
+            let wt = b.transpose(w, vec![1, 0]).unwrap();
+            let y = b.matmul(x, wt).unwrap();
+            let graph = b.finish(y).unwrap();
+            let key = graph.meta(x.id()).slot_key().unwrap().clone();
+            let fixture = Fixture {
+                name: label,
+                graph,
+                store,
+                steps: vec![
+                    vec![StepFixture {
+                        key: key.clone(),
+                        tensor: HostTensor::f32(vec![m, k], x_vals_0),
+                    }],
+                    vec![StepFixture {
+                        key,
+                        tensor: HostTensor::f32(vec![m, k], x_vals_1),
+                    }],
+                ],
+            };
+            let policy = Policy {
+                precision: MatmulPrecision::Narrow,
+                fragment_only: Some(dtype),
+                declared: true,
+                indexed_rows: None,
+            };
+            let options = CompileOptions {
+                fragment_only: policy.fragment_only,
+                declare_precision: policy.declared,
+                indexed_rows_pin: policy.indexed_rows,
+                ..engine
+                    .compile_options(CompileLimits::STANDARD)
+                    .with_matmul_precision(policy.precision)
+            };
+            let program = poot_graph_plan::compile(&fixture.graph, &t, &options).unwrap();
+            let sched = program
+                .planned()
+                .flat_map(|(_, plan)| plan.dispatches())
+                .find_map(|d| match d.choice() {
+                    KernelChoice::Generated(KernelRequest::Contraction(
+                        ContractionSpec::DenseTiled(spec),
+                    )) => Some(spec.schedule),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} {dtype:?}: expected DenseTiled contraction"));
+            let Schedule::FragmentTiled {
+                waves_m,
+                waves_n,
+                tile,
+                depth,
+                ..
+            } = sched
+            else {
+                panic!("{label} {dtype:?}: expected Schedule::FragmentTiled, got {sched:?}");
+            };
+            assert_eq!(tile.dtype, dtype);
+            assert_eq!(tile.layout, FragmentLayout::Declared(expected_map));
+
+            poot_executor_parity::precision::run_parity_declared(
+                &mut engine,
+                t,
+                std::slice::from_ref(&fixture),
+                policy,
+            )
+            .unwrap_or_else(|e| panic!("{label} {dtype:?}: {e}"));
+
+            let staged = staged_under(&engine, &fixture, t, policy);
+            let got_steps = run_outputs_under(&mut engine, t, &fixture, policy)
+                .unwrap_or_else(|e| panic!("{label} {dtype:?}: {e}"));
+            let mut oracle = oracle_for(program.graph(), &fixture.store);
+            let want = oracle(&fixture.steps[0]);
+            let got_f32 = got_steps[0].to_f32().unwrap();
+            let want_f32 = want.to_f32().unwrap();
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            for (&g, &r) in got_f32.iter().zip(want_f32.iter()) {
+                let abs = (g - r).abs();
+                let rel = abs / r.abs().max(1.0);
+                max_abs = max_abs.max(abs);
+                max_rel = max_rel.max(rel);
+            }
+            eprintln!(
+                "POOT-127 matmul arch={} tensor_core={:?} dtype={dtype:?} shape={m}x{k}x{n} waves={}x{} tile={}x{} depth={depth} max_abs={max_abs:.6e} max_rel={max_rel:.6e}",
+                arch.mcpu(),
+                arch.tensor_core,
+                waves_m.get(),
+                waves_n.get(),
+                tile.rows,
+                tile.cols,
+            );
+            assert_within_class(staged.numerics_class(), label, &got_f32, &want_f32);
+        }
+    }
+
+    // Unadjusted live-caps prefill attention (`hq = 32, hkv = 8, lq = 384, dk = dv = 128` ->
+    // `8 * (384 / 4) = 768 >= 304` row groups even at `br = 8` -> `384 >= 304` on MI300X!).
+    let (hq, hkv, n_rep, lq, lk, d) = (32usize, 8usize, 4usize, 384usize, 384usize, 128usize);
+    let q_f32_0 = make_f32_vals(hq * lq * d, 0x1270_0100, 4.0);
+    let q_f32_1 = make_f32_vals(hq * lq * d, 0x1270_1100, 4.0);
+    let k_tensor = HostTensor::f16(
+        vec![1, hkv, lk, d],
+        make_f32_vals(hkv * lk * d, 0x1270_0200, 1.0)
+            .into_iter()
+            .map(f32_to_f16)
+            .collect(),
+    );
+    let v_tensor = HostTensor::f16(
+        vec![1, hkv, lk, d],
+        make_f32_vals(hkv * lk * d, 0x1270_0300, 1.0)
+            .into_iter()
+            .map(f32_to_f16)
+            .collect(),
+    );
+    let mask_tensor = HostTensor::f32(
+        vec![1, 1, lq, lk],
+        (0..lq)
+            .flat_map(|i| (0..lk).map(move |j| if j <= i { 0.0 } else { -1.0e9 }))
+            .collect(),
+    );
+    let store = store_from_tensors(vec![
+        ("k", k_tensor.clone()),
+        ("v", v_tensor.clone()),
+        ("mask", mask_tensor.clone()),
+    ]);
+
+    let b = Builder::for_tests();
+    let q_slot = b
+        .slot_named(Slot::Activation, "q", TensorType::f32(vec![1, hq, lq, d]))
+        .unwrap();
+    let k_c = b
+        .constant("k", TensorType::new(vec![1, hkv, lk, d], DType::F16))
+        .unwrap();
+    let v_c = b
+        .constant("v", TensorType::new(vec![1, hkv, lk, d], DType::F16))
+        .unwrap();
+    let mask_c = b
+        .constant("mask", TensorType::f32(vec![1, 1, lq, lk]))
+        .unwrap();
+    let mut plan = b.append_plan(0).unwrap();
+    let out_id = plan
+        .equation(
+            OpKind::Attention(AttentionAttrs {
+                precision: OperandPrecision::Narrow(FragmentDtype::F16),
+                ..AttentionAttrs::new(n_rep, (d as f32).sqrt().recip(), None)
+            }),
+            [q_slot, k_c, v_c, mask_c]
+                .map(|v| Atom::Value(v.id()))
+                .to_vec(),
+        )
+        .unwrap();
+    plan.declare_result(out_id).unwrap();
+    let mut prepared = b.preflight_append(plan).unwrap();
+    let out = b.commit_append(&mut prepared).unwrap();
+    let attn_graph = b.finish(out).unwrap();
+    let q_key = attn_graph.meta(q_slot.id()).slot_key().unwrap().clone();
+    let attn_fixture = Fixture {
+        name: "prefill_attn_384_f16",
+        graph: attn_graph,
+        store,
+        steps: vec![
+            vec![StepFixture {
+                key: q_key.clone(),
+                tensor: HostTensor::f32(vec![1, hq, lq, d], q_f32_0),
+            }],
+            vec![StepFixture {
+                key: q_key,
+                tensor: HostTensor::f32(vec![1, hq, lq, d], q_f32_1),
+            }],
+        ],
+    };
+    let attn_policy = Policy::declared(MatmulPrecision::Exact);
+    let attn_options = CompileOptions {
+        declare_precision: true,
+        ..engine
+            .compile_options(CompileLimits::STANDARD)
+            .with_matmul_precision(MatmulPrecision::Exact)
+    };
+    let attn_program = poot_graph_plan::compile(&attn_fixture.graph, &t, &attn_options).unwrap();
+    let attn_sched = attn_program
+        .planned()
+        .flat_map(|(_, plan)| plan.dispatches())
+        .find_map(|d| match d.choice() {
+            KernelChoice::Generated(KernelRequest::Attention(spec)) => Some(spec.schedule),
+            KernelChoice::Generated(KernelRequest::AttentionRows(rows)) => Some(rows.spec.schedule),
+            _ => None,
+        })
+        .expect("expected tiled fragment attention on unadjusted device target");
+    let AttentionSchedule::Tiled {
+        br,
+        bc,
+        lanes,
+        micro: AttentionMicro::Fragment { layout, q, .. },
+    } = attn_sched
+    else {
+        panic!("expected AttentionMicro::Fragment on {arch:?}, got {attn_sched:?}");
+    };
+    assert_eq!(layout, FragmentLayout::Declared(expected_map));
+
+    poot_executor_parity::precision::run_parity_declared(
+        &mut engine,
+        t,
+        std::slice::from_ref(&attn_fixture),
+        attn_policy,
+    )
+    .unwrap();
+    let attn_staged = staged_under(&engine, &attn_fixture, t, attn_policy);
+    let got_attn_steps = run_outputs_under(&mut engine, t, &attn_fixture, attn_policy).unwrap();
+    let mut attn_oracle = oracle_for(attn_program.graph(), &attn_fixture.store);
+    let want_attn = attn_oracle(&attn_fixture.steps[0]);
+    let got_f32 = got_attn_steps[0].to_f32().unwrap();
+    let want_f32 = want_attn.to_f32().unwrap();
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    for (&g, &r) in got_f32.iter().zip(want_f32.iter()) {
+        let abs = (g - r).abs();
+        let rel = abs / r.abs().max(1.0);
+        max_abs = max_abs.max(abs);
+        max_rel = max_rel.max(rel);
+    }
+    eprintln!(
+        "POOT-127 attention arch={} tensor_core={:?} br={br} bc={bc} lanes={lanes} q={q:?} max_abs={max_abs:.6e} max_rel={max_rel:.6e}",
+        arch.mcpu(),
+        arch.tensor_core,
+    );
+    assert_within_class(
+        attn_staged.numerics_class(),
+        "prefill_attn_384_f16",
+        &got_f32,
+        &want_f32,
+    );
 }

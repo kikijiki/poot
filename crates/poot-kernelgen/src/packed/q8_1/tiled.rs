@@ -950,8 +950,9 @@ fn emit_lane_accumulators(e: &mut Emit, schedule: Q8_1Schedule, lane: Local) -> 
             layout,
             ..
         } => {
-            let wave = bin(e, Ty::Usize, BinOp::Div, copy(lane), cu(32));
-            let in_wave = bin(e, Ty::Usize, BinOp::Rem, copy(lane), cu(32));
+            let subgroup = layout.subgroup_lanes() as usize;
+            let wave = bin(e, Ty::Usize, BinOp::Div, copy(lane), cu(subgroup));
+            let in_wave = bin(e, Ty::Usize, BinOp::Rem, copy(lane), cu(subgroup));
             let wave_row = bin(e, Ty::Usize, BinOp::Div, copy(wave), cu(waves_n as usize));
             let wave_col = bin(e, Ty::Usize, BinOp::Rem, copy(wave), cu(waves_n as usize));
             let row_origin = bin(
@@ -990,6 +991,19 @@ fn emit_lane_accumulators(e: &mut Emit, schedule: Q8_1Schedule, lane: Local) -> 
                     let c_base = bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(rc));
                     let row_offsets: Vec<usize> = (0..frag_rows as usize)
                         .flat_map(|fi| (0..8usize).map(move |ev| fi * 16 + ev * 2))
+                        .collect();
+                    let col_offsets: Vec<usize> =
+                        (0..frag_cols as usize).map(|fj| fj * 16).collect();
+                    (r_base, row_offsets, c_base, col_offsets)
+                }
+                LaneMap::CdnaMfma => {
+                    let group = bin(e, Ty::Usize, BinOp::Div, copy(in_wave), cu(16));
+                    let rc = bin(e, Ty::Usize, BinOp::Rem, copy(in_wave), cu(16));
+                    let group4 = bin(e, Ty::Usize, BinOp::Mul, copy(group), cu(4));
+                    let r_base = bin(e, Ty::Usize, BinOp::Add, copy(row_origin), copy(group4));
+                    let c_base = bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(rc));
+                    let row_offsets: Vec<usize> = (0..frag_rows as usize)
+                        .flat_map(|fi| (0..4usize).map(move |ev| fi * 16 + ev))
                         .collect();
                     let col_offsets: Vec<usize> =
                         (0..frag_cols as usize).map(|fj| fj * 16).collect();
@@ -1455,8 +1469,9 @@ fn emit_int_mma_wb(
     lane_acc: &LaneAccumulators,
     p: IntMmaParams,
 ) {
-    let wave = bin(e, Ty::Usize, BinOp::Div, copy(p.lane), cu(32));
-    let in_wave = bin(e, Ty::Usize, BinOp::Rem, copy(p.lane), cu(32));
+    let subgroup = p.layout.subgroup_lanes() as usize;
+    let wave = bin(e, Ty::Usize, BinOp::Div, copy(p.lane), cu(subgroup));
+    let in_wave = bin(e, Ty::Usize, BinOp::Rem, copy(p.lane), cu(subgroup));
     let wave_row = bin(e, Ty::Usize, BinOp::Div, copy(wave), cu(p.waves_n));
     let wave_col = bin(e, Ty::Usize, BinOp::Rem, copy(wave), cu(p.waves_n));
     let row_origin = bin(
@@ -1527,6 +1542,11 @@ fn emit_int_mma_wb(
         Rdna3 {
             b_base0: Local,
         },
+        CdnaMfma {
+            group_u32: Local,
+            group_us: Local,
+            b_base0: Local,
+        },
     }
     let b_col_base = match p.layout {
         LaneMap::NvptxM16N8K16 => {
@@ -1548,6 +1568,15 @@ fn emit_int_mma_wb(
             }
         }
         LaneMap::Rdna3 => BColBase::Rdna3 { b_base0: c_w_base },
+        LaneMap::CdnaMfma => {
+            let group_us = bin(e, Ty::Usize, BinOp::Div, copy(in_wave), cu(16));
+            let group_u32 = usize_to_u32(e, group_us);
+            BColBase::CdnaMfma {
+                group_u32,
+                group_us,
+                b_base0: c_w_base,
+            }
+        }
     };
 
     // Hoist block-wide Scale and Min headers once per `wb` for each owned output column.
@@ -1627,6 +1656,23 @@ fn emit_int_mma_wb(
                             })
                             .collect()
                     }
+                    BColBase::CdnaMfma {
+                        group_u32,
+                        group_us,
+                        b_base0,
+                    } => {
+                        let base = add_const_us(e, b_base0, fj_w_off);
+                        let w = emit_unpack_s8x4_const_half_tid(
+                            e,
+                            info,
+                            W_LDS_ARRAY,
+                            base,
+                            const_k_half,
+                            group_u32,
+                            group_us,
+                        );
+                        vec![copy(w)]
+                    }
                 };
                 e.push(Statement::WmmaPackS8 {
                     which: WmmaMat::B,
@@ -1677,11 +1723,12 @@ fn emit_int_mma_wb(
                             }
                         }
                     }
-                    LaneMap::Rdna3 => {
+                    LaneMap::Rdna3 | LaneMap::CdnaMfma => {
                         let ci = fj;
                         let wf = w_factors[ci];
-                        for ev in 0..8usize {
-                            let ri = fi * 8 + ev;
+                        let elems = p.layout.accumulator_elements() as usize;
+                        for ev in 0..elems {
+                            let ri = fi * elems + ev;
                             let am = read_a_meta_from_lds(
                                 e,
                                 r_meta_base,

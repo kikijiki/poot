@@ -204,14 +204,27 @@ pub enum EmitRefusal {
     },
     /// An AMD GPU without the 16x16x16 matrix unit the tensor-core lowering targets.
     #[error(
-        "WMMA tensor-core codegen unsupported for AMD target {} (wave {}); only RDNA3/3.5 (gfx11xx) \
-         WMMA 16x16x16 is implemented",
+        "matrix-core codegen unsupported for AMD target {} (wave {}); only RDNA3/3.5 (gfx11xx, wave32) \
+         WMMA and CDNA3 (gfx942, wave64) MFMA 16x16x16 are implemented",
         .arch.mcpu(),
         .arch.wave
     )]
     AmdMatrixUnit {
         /// The GPU's architecture.
         arch: AmdArch,
+    },
+    /// An accumulator element access (`WmmaElemRead` / `WmmaElemWrite`) whose element index exceeds the
+    /// target's per-lane accumulator element count (`4` on wave64 CDNA MFMA).
+    #[error(
+        "fragment element index {idx} is out of range for {target:?} (a lane holds {elements} accumulator elements)"
+    )]
+    FragmentElementIndex {
+        /// The requested element index.
+        idx: u8,
+        /// Per-lane accumulator elements on `target`.
+        elements: u8,
+        /// The target asked to emit it.
+        target: CodegenTarget,
     },
     /// Element access to a fragment whose layout the target does not declare.
     #[error(

@@ -31,6 +31,7 @@ const SOURCES: &[(&str, &[u8])] = &[
     ("emit/async_copy.rs", include_bytes!("emit/async_copy.rs")),
     ("emit/core.rs", include_bytes!("emit/core.rs")),
     ("emit/memory.rs", include_bytes!("emit/memory.rs")),
+    ("emit/mfma.rs", include_bytes!("emit/mfma.rs")),
     ("emit/subgroup.rs", include_bytes!("emit/subgroup.rs")),
     ("emit/targets.rs", include_bytes!("emit/targets.rs")),
     ("emit/value.rs", include_bytes!("emit/value.rs")),

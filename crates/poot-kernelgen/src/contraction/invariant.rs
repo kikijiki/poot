@@ -506,7 +506,7 @@ fn a_compiled_choice_never_runs_a_tiling_its_compiler_spills() {
         cases.iter().any(|case| {
             matches!(
                 selection(case, &device.caps, Feasibility::Model),
-                Some((_, Selection::Narrowed(tiling))) if tiling.workgroup_lanes() > super::FRAGMENT_LANES
+                Some((_, Selection::Narrowed(tiling))) if tiling.workgroup_lanes() > tiling.micro.owner_lanes()
             )
         })
     });

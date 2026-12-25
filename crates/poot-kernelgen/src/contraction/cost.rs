@@ -17,24 +17,35 @@
 //! same terms was measured and left out (POOT-1489): over the 88 cells of the indexed microbench it classified no cell
 //! better than the issues alone, and its byte ratio was not identified by them.
 
-use poot_target::calibration::CostRatios;
+use poot_target::{FragmentLayout, LaneMap, calibration::CostRatios};
 
 use super::{RegisterTiling, TiledRows, TiledShape};
 use crate::data_movement::expert_group_scan_steps;
-use crate::microtile::{FRAGMENT_LANES, MicroTile};
+use crate::microtile::{FragmentTile, MicroTile};
 use crate::precision::rounding_ops;
 
 /// The issue cost, in FMAs, of what one lane does per staged `K` value: an FMA per accumulator (the unit), an LDS
 /// read per operand value of the step and a staged value (a global load, its LDS write and its share of the round's
 /// two barriers). The last two are the device's measured [`CostRatios`] (`PerfCalibration::cost`).
 const FMA_COST: f64 = 1.0;
-/// The reads a lane issues to load one operand fragment, 16 values of 2 bytes adjacent in an `X`-major staged tile
-/// (every fragment operand is staged so, [`MicroTile::staged_major`]): two 16-byte reads.
+/// The reads a wave32 lane issues to load one operand fragment, 16 values of 2 bytes adjacent in an `X`-major staged
+/// tile (every fragment operand is staged so, [`MicroTile::staged_major`]): two 16-byte reads (`1.0` 8-byte read on
+/// 64-lane CDNA MFMA, where each lane holds 4 two-byte values).
 const FRAGMENT_LOAD_READS: f64 = 2.0;
-/// The lane FMAs of one fragment multiply before the matrix unit's speed credit: a 16x16x16 multiply is 4096 FMAs
-/// spread over 32 lanes. The unit runs [`poot_target::FragmentConfig::fma_rate`] times the FMA rate (1 where the
-/// device does not report it: no credit).
-const FRAGMENT_MULTIPLY_FMAS: f64 = 4096.0 / FRAGMENT_LANES as f64;
+
+fn fragment_load_reads(tile: FragmentTile) -> f64 {
+    if tile.layout == FragmentLayout::Declared(LaneMap::CdnaMfma) {
+        1.0
+    } else {
+        FRAGMENT_LOAD_READS
+    }
+}
+
+/// The lane FMAs of one 16x16x16 fragment multiply (4096 FMAs) spread across its subgroup's lanes (`32` on wave32,
+/// `64` on wave64 CDNA MFMA) before the matrix unit's speed credit ([`poot_target::FragmentConfig::fma_rate`]).
+fn fragment_multiply_fmas(tile: FragmentTile) -> f64 {
+    4096.0 / f64::from(tile.layout.subgroup_lanes())
+}
 /// Fractional barrier/drain stall overhead when a single-stage `SiblingTiled` launch runs below
 /// [`poot_target::calibration::GemmLaunch::fill_workgroups_per_unit`] co-resident workgroups per CU
 /// (`1 + SINGLE_WG_BARRIER_PENALTY * (1 - co_resident / fill_wgs)`): at 1 WG/CU vs 2 WGs/CU, this
@@ -134,7 +145,7 @@ impl ContractionCost {
     /// The modelled time of `shape` under `tiling`.
     ///
     /// One lane's work per `K` value is its [`FMA_COST`]s (a scalar tile) or its share of the fragment multiplies
-    /// ([`FRAGMENT_MULTIPLY_FMAS`] per 16 values over the unit's `fma_rate`), its LDS reads and its share of the
+    /// ([`fragment_multiply_fmas`] per 16 values over the unit's `fma_rate`), its LDS reads and its share of the
     /// tile's staged values (both at the device's calibrated [`CostRatios`]), over the tiles that compute
     /// ([`TiledShape::working_row_tiles`]: a grouped tile is one expert's, whole tiles per bucket). The device runs
     /// `caps.compute_units` units, each saturated by `caps.gemm_launch().saturating_lanes` resident lanes: the
@@ -204,7 +215,8 @@ impl ContractionCost {
             }
             MicroTile::Fragment(tile) => {
                 let kappa = tiling.micro.kappa() as f64;
-                (f64::from(tile.rows) + sibs * f64::from(tile.cols)) * FRAGMENT_LOAD_READS / kappa
+                (f64::from(tile.rows) + sibs * f64::from(tile.cols)) * fragment_load_reads(tile)
+                    / kappa
             }
         };
         let wg_lds = super::tiled::combined_lds_bytes(
@@ -272,17 +284,18 @@ impl ContractionCost {
                 (rows * cols * FMA_COST, rows + cols)
             }
             MicroTile::Fragment(tile) => {
-                // A fragment multiply per 16 values, and a lane loads 16 values of each operand fragment in
-                // `FRAGMENT_LOAD_READS` reads.
+                // A fragment multiply per 16 values, and a lane loads its share of each operand fragment.
                 let kappa = tiling.micro.kappa() as f64;
-                let loads = f64::from(tile.rows + tile.cols) * FRAGMENT_LOAD_READS;
+                let loads = f64::from(tile.rows + tile.cols) * fragment_load_reads(tile);
                 let fma_rate = caps
                     .matrix_units
                     .known()
                     .and_then(|units| units.config(tile.dtype)?.fma_rate.known())
                     .map_or(1.0, |rate| f64::from(rate.max(1)));
                 (
-                    f64::from(tile.rows * tile.cols) * FRAGMENT_MULTIPLY_FMAS / fma_rate / kappa,
+                    f64::from(tile.rows * tile.cols) * fragment_multiply_fmas(tile)
+                        / fma_rate
+                        / kappa,
                     loads / kappa,
                 )
             }

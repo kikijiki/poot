@@ -4,6 +4,7 @@ use poot_kernel_ir::{
     FragmentMajor, FragmentRole, FragmentTy, Operand, Ty, WmmaDtype, WmmaMat, WmmaShape,
     accumulator_map,
 };
+use poot_target::AmdTensorCore;
 
 use super::{
     AieCoreGap, CodegenTarget, EmitError, EmitRefusal, Emitter, Local, Place, PlaceAccess,
@@ -237,10 +238,21 @@ impl<'a> Emitter<'a> {
             };
         }
         match self.target {
-            CodegenTarget::AmdGcn(_) => Ok(if is_acc {
-                "<8 x float>".into()
-            } else {
-                "<8 x i32>".into()
+            CodegenTarget::AmdGcn(arch) => Ok(match arch.tensor_core {
+                AmdTensorCore::CdnaMfma => {
+                    if is_acc {
+                        "<4 x float>".into()
+                    } else {
+                        "<2 x i32>".into()
+                    }
+                }
+                AmdTensorCore::Rdna3Wmma | AmdTensorCore::None => {
+                    if is_acc {
+                        "<8 x float>".into()
+                    } else {
+                        "<8 x i32>".into()
+                    }
+                }
             }),
             CodegenTarget::Nvptx => Ok(if is_acc {
                 "<8 x float>".into()
@@ -569,10 +581,13 @@ impl<'a> Emitter<'a> {
         };
         match self.target {
             CodegenTarget::SpirvVulkan => self.emit_wmma_load_coopmat(which, tile, stride, dst, w),
-            CodegenTarget::AmdGcn(_) => {
-                self.require_amd_wmma()?;
-                self.emit_wmma_load_amdgcn(which, dtype, tile, stride, dst, w)
-            }
+            CodegenTarget::AmdGcn(arch) => match arch.tensor_core {
+                AmdTensorCore::None => Err(EmitRefusal::AmdMatrixUnit { arch }.into()),
+                AmdTensorCore::Rdna3Wmma => {
+                    self.emit_wmma_load_amdgcn(which, dtype, tile, stride, dst, w)
+                }
+                AmdTensorCore::CdnaMfma => self.emit_mfma_load_global(which, tile, stride, dst, w),
+            },
             CodegenTarget::Nvptx => {
                 let (ptr, _, addr) = self.element_ptr(tile, w)?;
                 let ptr_ty = if addr == 0 {
@@ -650,65 +665,107 @@ impl<'a> Emitter<'a> {
             CodegenTarget::SpirvVulkan => {
                 self.emit_wmma_load_lds_coopmat(role, array, base, major, stride, dst, w)
             }
-            CodegenTarget::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(arch) => {
                 let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
-                self.require_amd_wmma()?;
                 let elem_ty = &self.body.workgroup_locals[array as usize].elem_ty;
-                match role {
-                    FragmentRole::Matrix(which) if dtype == WmmaDtype::S8 => {
-                        let base_aligned = match base {
-                            Operand::Const(poot_kernel_ir::Constant::Usize(v)) => {
-                                v.is_multiple_of(4)
-                            }
-                            _ => true,
-                        };
-                        self.emit_wmma_load_ab_s8_amdgcn(
-                            which,
-                            major,
-                            StridedTile {
-                                ptr_ty: "ptr addrspace(3)",
-                                ptr: &ptr,
+                match arch.tensor_core {
+                    AmdTensorCore::None => Err(EmitRefusal::AmdMatrixUnit { arch }.into()),
+                    AmdTensorCore::Rdna3Wmma => match role {
+                        FragmentRole::Matrix(which) if dtype == WmmaDtype::S8 => {
+                            let base_aligned = match base {
+                                Operand::Const(poot_kernel_ir::Constant::Usize(v)) => {
+                                    v.is_multiple_of(4)
+                                }
+                                _ => true,
+                            };
+                            self.emit_wmma_load_ab_s8_amdgcn(
+                                which,
+                                major,
+                                StridedTile {
+                                    ptr_ty: "ptr addrspace(3)",
+                                    ptr: &ptr,
+                                    stride,
+                                },
+                                stride.is_multiple_of(4) && base_aligned,
+                                dst,
+                                w,
+                            )
+                        }
+                        FragmentRole::Matrix(which) => {
+                            let mat_elem = if *elem_ty == Ty::U32 {
+                                match dtype {
+                                    WmmaDtype::F16 => "half",
+                                    WmmaDtype::Bf16 => "bfloat",
+                                    WmmaDtype::S8 => unreachable!("handled above"),
+                                }
+                            } else {
+                                &elem
+                            };
+                            self.emit_wmma_load_ab_amdgcn(
+                                which,
+                                major,
                                 stride,
-                            },
-                            stride.is_multiple_of(4) && base_aligned,
-                            dst,
-                            w,
-                        )
-                    }
-                    FragmentRole::Matrix(which) => {
-                        let mat_elem = if *elem_ty == Ty::U32 {
-                            match dtype {
-                                WmmaDtype::F16 => "half",
-                                WmmaDtype::Bf16 => "bfloat",
-                                WmmaDtype::S8 => unreachable!("handled above"),
-                            }
-                        } else {
-                            &elem
-                        };
-                        self.emit_wmma_load_ab_amdgcn(
-                            which,
-                            major,
-                            stride,
-                            AmdTilePtr::lds(&ptr, mat_elem),
-                            dst,
-                            w,
-                        )
-                    }
-                    FragmentRole::Accumulator => {
-                        let acc_elem = if *elem_ty == Ty::U32 {
-                            Self::acc_elem_llty(dtype)
-                        } else {
-                            &elem
-                        };
-                        self.emit_wmma_load_acc_amdgcn(
-                            dtype,
-                            major,
-                            stride,
-                            AmdTilePtr::lds(&ptr, acc_elem),
-                            dst,
-                            w,
-                        )
-                    }
+                                AmdTilePtr::lds(&ptr, mat_elem),
+                                dst,
+                                w,
+                            )
+                        }
+                        FragmentRole::Accumulator => {
+                            let acc_elem = if *elem_ty == Ty::U32 {
+                                Self::acc_elem_llty(dtype)
+                            } else {
+                                &elem
+                            };
+                            self.emit_wmma_load_acc_amdgcn(
+                                dtype,
+                                major,
+                                stride,
+                                AmdTilePtr::lds(&ptr, acc_elem),
+                                dst,
+                                w,
+                            )
+                        }
+                    },
+                    AmdTensorCore::CdnaMfma => match role {
+                        FragmentRole::Matrix(which) => {
+                            let mat_elem = if *elem_ty == Ty::U32 {
+                                match dtype {
+                                    WmmaDtype::F16 => "half",
+                                    WmmaDtype::Bf16 => "bfloat",
+                                    WmmaDtype::S8 => {
+                                        return Err(EmitRefusal::IntMatrixUnsupported {
+                                            target: self.target,
+                                        }
+                                        .into());
+                                    }
+                                }
+                            } else {
+                                &elem
+                            };
+                            self.emit_mfma_load_ab(
+                                which,
+                                major,
+                                stride,
+                                AmdTilePtr::lds(&ptr, mat_elem),
+                                dst,
+                                w,
+                            )
+                        }
+                        FragmentRole::Accumulator => {
+                            let acc_elem = if *elem_ty == Ty::U32 {
+                                Self::acc_elem_llty(dtype)
+                            } else {
+                                &elem
+                            };
+                            self.emit_mfma_load_acc(
+                                major,
+                                stride,
+                                AmdTilePtr::lds(&ptr, acc_elem),
+                                dst,
+                                w,
+                            )
+                        }
+                    },
                 }
             }
             CodegenTarget::Nvptx => {
@@ -1328,7 +1385,8 @@ impl<'a> Emitter<'a> {
         self.store_place(&Place::local(dst), &cur, acc_vec, w)
     }
 
-    /// Accumulator element read: `dst = acc[idx]` of this lane, under the declared [`accumulator_map`].
+    /// Accumulator element read: `dst = acc[idx]` of this lane, under the declared [`accumulator_map`]
+    /// (or 4-element wave64 layout on `CdnaMfma`).
     pub(super) fn emit_wmma_elem_read(
         &mut self,
         src: Local,
@@ -1337,6 +1395,11 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.require_declared_fragment_layout("WmmaElemRead")?;
+        if let CodegenTarget::AmdGcn(arch) = self.target
+            && arch.tensor_core == AmdTensorCore::CdnaMfma
+        {
+            return self.emit_mfma_elem_read(src, idx, dst, w);
+        }
         let dtype = match self.body.local_ty(src) {
             Ty::Fragment(f) => f.dtype,
             _ => WmmaDtype::F16,
@@ -1349,7 +1412,8 @@ impl<'a> Emitter<'a> {
         self.store_place(&Place::local(dst), &v, acc_elem, w)
     }
 
-    /// Accumulator element write: `acc[idx] = value` of this lane, under the declared [`accumulator_map`].
+    /// Accumulator element write: `acc[idx] = value` of this lane, under the declared [`accumulator_map`]
+    /// (or 4-element wave64 layout on `CdnaMfma`).
     pub(super) fn emit_wmma_elem_write(
         &mut self,
         dst: Local,
@@ -1358,6 +1422,11 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.require_declared_fragment_layout("WmmaElemWrite")?;
+        if let CodegenTarget::AmdGcn(arch) = self.target
+            && arch.tensor_core == AmdTensorCore::CdnaMfma
+        {
+            return self.emit_mfma_elem_write(dst, idx, value, w);
+        }
         let dtype = match self.body.local_ty(dst) {
             Ty::Fragment(f) => f.dtype,
             _ => WmmaDtype::F16,
@@ -1401,10 +1470,11 @@ impl<'a> Emitter<'a> {
         self.wmma_check_target(dtype, shape)?;
         match self.target {
             CodegenTarget::SpirvVulkan => self.emit_wmma_mma_coopmat(operands, w),
-            CodegenTarget::AmdGcn(_) => {
-                self.require_amd_wmma()?;
-                self.emit_wmma_mma_amdgcn(dtype, operands, w)
-            }
+            CodegenTarget::AmdGcn(arch) => match arch.tensor_core {
+                AmdTensorCore::None => Err(EmitRefusal::AmdMatrixUnit { arch }.into()),
+                AmdTensorCore::Rdna3Wmma => self.emit_wmma_mma_amdgcn(dtype, operands, w),
+                AmdTensorCore::CdnaMfma => self.emit_mfma_mma(dtype, operands, w),
+            },
             CodegenTarget::Nvptx => self.emit_wmma_mma_nvptx(dtype, operands, w),
             CodegenTarget::AieCore => self.emit_wmma_mma_aie(operands, w),
         }
@@ -1559,10 +1629,13 @@ impl<'a> Emitter<'a> {
         self.wmma_check_target(dtype, shape)?;
         match self.target {
             CodegenTarget::SpirvVulkan => self.emit_wmma_store_coopmat(tile, stride, src, w),
-            CodegenTarget::AmdGcn(_) => {
-                self.require_amd_wmma()?;
-                self.emit_wmma_store_amdgcn(dtype, tile, stride, src, w)
-            }
+            CodegenTarget::AmdGcn(arch) => match arch.tensor_core {
+                AmdTensorCore::None => Err(EmitRefusal::AmdMatrixUnit { arch }.into()),
+                AmdTensorCore::Rdna3Wmma => {
+                    self.emit_wmma_store_amdgcn(dtype, tile, stride, src, w)
+                }
+                AmdTensorCore::CdnaMfma => self.emit_mfma_store_global(tile, stride, src, w),
+            },
             CodegenTarget::Nvptx => self.emit_wmma_store_nvptx(dtype, tile, stride, src, w),
             CodegenTarget::AieCore => self.emit_wmma_store_aie(tile, stride, src, w),
         }
@@ -1714,22 +1787,31 @@ impl<'a> Emitter<'a> {
             CodegenTarget::SpirvVulkan => {
                 self.emit_wmma_store_lds_coopmat(array, base, major, stride, src, w)
             }
-            CodegenTarget::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(arch) => {
                 let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
-                self.require_amd_wmma()?;
                 let acc_elem = if self.body.workgroup_locals[array as usize].elem_ty == Ty::U32 {
                     Self::acc_elem_llty(dtype)
                 } else {
                     &elem
                 };
-                self.emit_wmma_store_acc_amdgcn(
-                    dtype,
-                    major,
-                    stride,
-                    AmdTilePtr::lds(&ptr, acc_elem),
-                    src,
-                    w,
-                )
+                match arch.tensor_core {
+                    AmdTensorCore::None => Err(EmitRefusal::AmdMatrixUnit { arch }.into()),
+                    AmdTensorCore::Rdna3Wmma => self.emit_wmma_store_acc_amdgcn(
+                        dtype,
+                        major,
+                        stride,
+                        AmdTilePtr::lds(&ptr, acc_elem),
+                        src,
+                        w,
+                    ),
+                    AmdTensorCore::CdnaMfma => self.emit_mfma_store_acc(
+                        major,
+                        stride,
+                        AmdTilePtr::lds(&ptr, acc_elem),
+                        src,
+                        w,
+                    ),
+                }
             }
             CodegenTarget::Nvptx => {
                 let (ptr, _) = self.lds_tile_ptr(array, base, w)?;
@@ -1786,9 +1868,9 @@ impl<'a> Emitter<'a> {
 /// (`ptr` for generic/global, `ptr addrspace(3)` for LDS) and the tile's element LLVM type.
 #[derive(Clone, Copy)]
 pub(super) struct AmdTilePtr<'p> {
-    ptr_ty: &'static str,
-    ptr: &'p str,
-    elem: &'p str,
+    pub(super) ptr_ty: &'static str,
+    pub(super) ptr: &'p str,
+    pub(super) elem: &'p str,
 }
 
 impl<'p> AmdTilePtr<'p> {

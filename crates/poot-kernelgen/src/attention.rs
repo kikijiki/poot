@@ -299,15 +299,16 @@ impl AttentionSpec {
         clustered_lds_bytes(clusters, n_rep, dv)
     }
 
-    /// Whether the schedule multiplies on matrix fragments, which need their subgroup of lanes ([`AttentionMicro::Fragment`]).
-    pub fn uses_fragments(&self) -> bool {
-        matches!(
-            self.schedule,
+    /// Subgroup lane width required when this schedule multiplies on matrix fragments (`Some(64)` for CDNA MFMA,
+    /// `Some(32)` for wave32 WMMA/MMA/coopmat, `None` otherwise).
+    pub(crate) fn fragment_subgroup_lanes(&self) -> Option<u32> {
+        match self.schedule {
             AttentionSchedule::Tiled {
-                micro: AttentionMicro::Fragment { .. },
+                micro: AttentionMicro::Fragment { layout, .. },
                 ..
-            }
-        )
+            } => Some(layout.subgroup_lanes()),
+            _ => None,
+        }
     }
 
     /// The `f32` elements the split schedule's partial state occupies: `(o[dv], m, l)` per `(row, split)`,
@@ -568,11 +569,12 @@ pub enum AttentionMicro {
         /// Each lane's part of the `(br * n_rep) x dv` output accumulator.
         out: LaneTile,
     },
-    /// Each wave of 32 lanes accumulates matrix fragments of 16x16 outputs from `dtype` operands staged in
-    /// workgroup memory (POOT-1437, POOT-1353). The waves of a tile form a `waves_m x waves_n` grid, and both
-    /// grids hold the workgroup's `lanes / 32` waves; where `br * n_rep` is not a multiple of 16 (such as the
-    /// 12 heads of a KV group at `br == 1`), the tile's M dimension is padded to the next multiple of 16 and
-    /// the padded rows are discarded on store. The schedule's operand precision must narrow to `dtype`.
+    /// Each wave accumulates matrix fragments of 16x16 outputs from `dtype` operands staged in
+    /// workgroup memory (POOT-1437, POOT-1353, POOT-127). The waves of a tile form a `waves_m x waves_n` grid,
+    /// and both grids hold the workgroup's `lanes / layout.subgroup_lanes()` waves; where `br * n_rep` is not a
+    /// multiple of 16 (such as the 12 heads of a KV group at `br == 1`), the tile's M dimension is padded to
+    /// the next multiple of 16 and the padded rows are discarded on store. The schedule's operand precision
+    /// must narrow to `dtype`.
     Fragment {
         /// The operand dtype of Q, K, P and V; the accumulators are f32.
         dtype: poot_target::FragmentDtype,

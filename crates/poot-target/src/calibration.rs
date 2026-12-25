@@ -609,6 +609,10 @@ pub fn vulkan_matrix_fma_rate(vendor_id: u32, device_name: &str) -> Queried<u8> 
 /// 40-45 against 10.8 TFLOP/s (`receipts/1429-narrow-operands/design.md` section 1.1).
 pub const GFX11_MATRIX_FMA_RATE: u8 = 4;
 
+/// The MI300X's (gfx942, CDNA3) matrix-unit rate: AMD's Instinct MI300X datasheet, BF16 and FP16 Matrix Core
+/// 1307.4 TFLOPS dense against FP32 vector 163.4 TFLOPS, 8.0x.
+pub const GFX942_MATRIX_FMA_RATE: u8 = 8;
+
 /// The A100's (sm_80) matrix-unit rate: NVIDIA's A100 datasheet, BF16 and FP16 Tensor Core 312 TFLOPS dense
 /// against FP32 19.5 TFLOPS, 16x.
 pub const SM80_MATRIX_FMA_RATE: u8 = 16;
@@ -1008,6 +1012,11 @@ mod tests {
             source: "measured gfx1151 peaks, 40-45 TFLOP/s matrix against 10.8 TFLOP/s FMA (receipts/1429-narrow-operands/design.md section 1.1)",
         },
         Provenance {
+            name: "GFX942_MATRIX_FMA_RATE",
+            value: 8.0,
+            source: "AMD Instinct MI300X datasheet (gfx942, CDNA3): BF16 and FP16 Matrix Core 1307.4 TFLOPS dense over FP32 vector 163.4 TFLOPS (8.0x)",
+        },
+        Provenance {
             name: "SM80_MATRIX_FMA_RATE",
             value: 16.0,
             source: "NVIDIA A100 datasheet: BF16 and FP16 Tensor Core 312 TFLOPS dense over FP32 19.5 TFLOPS",
@@ -1332,6 +1341,7 @@ mod tests {
             "sm_86 identified no cost ratio"
         );
         assert_provenance("GFX11_MATRIX_FMA_RATE", GFX11_MATRIX_FMA_RATE);
+        assert_provenance("GFX942_MATRIX_FMA_RATE", GFX942_MATRIX_FMA_RATE);
         assert_provenance("SM80_MATRIX_FMA_RATE", SM80_MATRIX_FMA_RATE);
         assert_provenance("SM90_MATRIX_FMA_RATE", SM90_MATRIX_FMA_RATE);
         assert_provenance("GEFORCE_MATRIX_FMA_RATE", GEFORCE_MATRIX_FMA_RATE);
@@ -1390,6 +1400,7 @@ mod tests {
             "STRIX_HALO_ATTENTION_KEY_BLOCK_WIDEST",
             "STRIX_HALO_ATTENTION_KEY_BLOCK_NARROWEST",
             "GFX11_MATRIX_FMA_RATE",
+            "GFX942_MATRIX_FMA_RATE",
             "SM80_MATRIX_FMA_RATE",
             "SM90_MATRIX_FMA_RATE",
             "GEFORCE_MATRIX_FMA_RATE",

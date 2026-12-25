@@ -792,7 +792,7 @@ fn s8_wmma_pack_verify_serialize_and_interp_for_both_lane_maps() {
         }
     }
 
-    for layout in [LaneMap::Rdna3, LaneMap::NvptxM16N8K16] {
+    for layout in [LaneMap::Rdna3, LaneMap::NvptxM16N8K16, LaneMap::CdnaMfma] {
         let slice_u32 = Ty::Ref {
             mutable: false,
             pointee: Box::new(Ty::Slice(Box::new(Ty::U32))),
@@ -804,12 +804,14 @@ fn s8_wmma_pack_verify_serialize_and_interp_for_both_lane_maps() {
         let n_words = match layout {
             LaneMap::Rdna3 => 4,
             LaneMap::NvptxM16N8K16 => 2,
+            LaneMap::CdnaMfma => 1,
         };
-        // Per-lane pre-indexed word buffers (32 lanes * n_words) so each lane loads its own words
+        let n_lanes = layout.subgroup_lanes() as usize;
+        // Per-lane pre-indexed word buffers (n_lanes * n_words) so each lane loads its own words
         // and feeds them into `WmmaPackS8`.
-        let mut lane_a = vec![0u32; 32 * n_words];
-        let mut lane_b = vec![0u32; 32 * n_words];
-        for lane in 0..32 {
+        let mut lane_a = vec![0u32; n_lanes * n_words];
+        let mut lane_b = vec![0u32; n_lanes * n_words];
+        for lane in 0..n_lanes {
             match layout {
                 LaneMap::Rdna3 => {
                     let rc = lane % 16;
@@ -825,6 +827,12 @@ fn s8_wmma_pack_verify_serialize_and_interp_for_both_lane_maps() {
                     lane_a[lane * 2 + 1] = a_words[(group + 8) * 4 + tid];
                     lane_b[lane * 2] = b_words[group * 4 + tid];
                     lane_b[lane * 2 + 1] = b_words[(group + 8) * 4 + tid];
+                }
+                LaneMap::CdnaMfma => {
+                    let group = lane / 16;
+                    let rc = lane % 16;
+                    lane_a[lane] = a_words[rc * 4 + group];
+                    lane_b[lane] = b_words[rc * 4 + group];
                 }
             }
         }
@@ -1001,7 +1009,7 @@ fn s8_wmma_pack_verify_serialize_and_interp_for_both_lane_maps() {
                 },
             ],
         );
-        body.workgroup_size = [32, 1, 1];
+        body.workgroup_size = [n_lanes as u32, 1, 1];
         body.verify().unwrap();
 
         // serialize_grid refuses WmmaPackS8 as Subgroup.
@@ -1009,7 +1017,7 @@ fn s8_wmma_pack_verify_serialize_and_interp_for_both_lane_maps() {
             serialize_grid(
                 &body,
                 Grid {
-                    threads: [32, 1, 1]
+                    threads: [n_lanes as u32, 1, 1]
                 }
             )
             .unwrap_err(),
@@ -1032,7 +1040,7 @@ fn s8_wmma_pack_verify_serialize_and_interp_for_both_lane_maps() {
             .iter_mut()
             .find(|s| matches!(s, Statement::WmmaPackS8 { .. }))
         {
-            *words = vec![Operand::Const(Constant::U32(0))].into_boxed_slice();
+            *words = Vec::new().into_boxed_slice();
         }
         assert!(matches!(
             wrong_count.verify().unwrap_err().kind,

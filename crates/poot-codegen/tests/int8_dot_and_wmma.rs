@@ -156,6 +156,7 @@ fn dot4_distinct_constants_kernel(name: &str, a: u32, b: u32, acc: i32) -> Body 
 fn s8_wmma_kernel(name: &str, layout: LaneMap) -> Body {
     let shape = WmmaShape::M16N16K16;
     let word_count = match layout {
+        LaneMap::CdnaMfma => 1usize,
         LaneMap::NvptxM16N8K16 => 2usize,
         LaneMap::Rdna3 => 4usize,
     };
@@ -487,6 +488,7 @@ fn unsupported_targets_refuse_dot4_and_s8_wmma_with_typed_errors() {
         CodegenTarget::AmdGcn(AmdArch::new("gfx1151", 64)),
         CodegenTarget::AmdGcn(AmdArch::new("gfx1201", 32)),
         CodegenTarget::AmdGcn(AmdArch::new("gfx90a", 64)),
+        CodegenTarget::AmdGcn(AmdArch::new("gfx942", 64)),
     ] {
         let err = emit_llvm_ir(&s8_rdna, target).unwrap_err();
         assert!(
@@ -558,4 +560,221 @@ fn unsupported_targets_refuse_dot4_and_s8_wmma_with_typed_errors() {
         ),
         "expected WmmaPackLayout on gfx1151, got {err_amd:?}"
     );
+}
+
+#[test]
+fn cdna_mfma_emits_and_compiles_wave64_bf16_and_f16_and_refuses_elem_idx_out_of_range() {
+    use poot_kernel_ir::{FragmentMajor, FragmentRole};
+
+    let gfx942 = CodegenTarget::AmdGcn(AmdArch::new("gfx942", 64));
+    for (dtype, elem_ty, expected_intrin) in [
+        (
+            WmmaDtype::Bf16,
+            Ty::BF16,
+            "@llvm.amdgcn.mfma.f32.16x16x16bf16.1k(",
+        ),
+        (
+            WmmaDtype::F16,
+            Ty::F16,
+            "@llvm.amdgcn.mfma.f32.16x16x16f16(",
+        ),
+    ] {
+        let shape = WmmaShape::M16N16K16;
+        let locals = vec![
+            LocalDecl {
+                ty: Ty::Unit,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice(elem_ty.clone(), false),
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice(Ty::F32, true),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::F32,
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix_major(
+                    WmmaMat::A,
+                    dtype,
+                    shape,
+                    FragmentMajor::Row,
+                )),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix_major(
+                    WmmaMat::B,
+                    dtype,
+                    shape,
+                    FragmentMajor::Col,
+                )),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::accumulator(dtype, shape)),
+                mutable: true,
+            },
+        ];
+        let mut body = Body::new(
+            format!("cdna_mfma_{dtype:?}"),
+            2,
+            locals,
+            vec![BasicBlock {
+                statements: vec![
+                    Statement::Assign(
+                        Place::local(l(3)),
+                        Rvalue::Use(Operand::Const(Constant::Usize(0))),
+                    ),
+                    Statement::WmmaZero {
+                        dtype,
+                        shape,
+                        dst: l(7),
+                    },
+                    Statement::WmmaLoad {
+                        role: FragmentRole::Matrix(WmmaMat::A),
+                        dtype,
+                        shape,
+                        tile: Place {
+                            local: l(1),
+                            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(l(3))],
+                        },
+                        stride: 16,
+                        dst: l(5),
+                    },
+                    Statement::WmmaLoadLds {
+                        role: FragmentRole::Matrix(WmmaMat::B),
+                        dtype,
+                        shape,
+                        array: 0,
+                        base: Operand::Const(Constant::Usize(0)),
+                        major: FragmentMajor::Col,
+                        stride: 24,
+                        dst: l(6),
+                    },
+                    Statement::WmmaMma {
+                        dtype,
+                        shape,
+                        a: l(5),
+                        b: l(6),
+                        c: l(7),
+                        dst: l(7),
+                    },
+                    Statement::WmmaElemRead {
+                        src: l(7),
+                        idx: 3,
+                        dst: l(4),
+                    },
+                    Statement::WmmaElemWrite {
+                        dst: l(7),
+                        idx: 3,
+                        value: Operand::Copy(Place::local(l(4))),
+                    },
+                    Statement::WmmaStoreLds {
+                        dtype,
+                        shape,
+                        array: 1,
+                        base: Operand::Const(Constant::Usize(0)),
+                        major: FragmentMajor::Row,
+                        stride: 16,
+                        src: l(7),
+                    },
+                    Statement::WmmaLoadLds {
+                        role: FragmentRole::Accumulator,
+                        dtype,
+                        shape,
+                        array: 1,
+                        base: Operand::Const(Constant::Usize(0)),
+                        major: FragmentMajor::Row,
+                        stride: 16,
+                        dst: l(7),
+                    },
+                    Statement::WmmaStore {
+                        dtype,
+                        shape,
+                        tile: Place {
+                            local: l(2),
+                            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(l(3))],
+                        },
+                        stride: 16,
+                        src: l(7),
+                    },
+                ],
+                terminator: Terminator::Return,
+            }],
+        );
+        body.workgroup_size = [64, 1, 1];
+        body.workgroup_locals
+            .push(poot_kernel_ir::WorkgroupLocalDecl {
+                elem_ty,
+                len: 16 * 24,
+            });
+        body.workgroup_locals
+            .push(poot_kernel_ir::WorkgroupLocalDecl {
+                elem_ty: Ty::F32,
+                len: 256,
+            });
+        body.verify().unwrap();
+
+        let ir = emit_llvm_ir(&body, gfx942).expect("gfx942 MFMA IR");
+        assert!(ir.contains(expected_intrin), "{ir}");
+        assert!(ir.contains("<2 x i32>"), "{ir}");
+        assert!(ir.contains("<4 x float>"), "{ir}");
+        assert!(ir.contains("and i32") && ir.contains(", 63"), "{ir}");
+
+        if std::env::var_os("POOT_AMD_CLANG").is_some() {
+            let dir = std::env::temp_dir().join("poot-codegen-cdna-mfma-test");
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = dir.join(format!("cdna_mfma_{dtype:?}.hsaco"));
+            compile(&body, gfx942, &out).expect("offline gfx942 HSACO compile");
+            assert!(std::fs::metadata(&out).unwrap().len() > 0);
+        }
+
+        // Element index 4 (>= 4) is valid in target-independent Body::verify (< 8), runs on Rdna3
+        // (<8 x float>), and is refused with FragmentElementIndex on wave64 CdnaMfma (<4 x float>).
+        let mut bad_read = body.clone();
+        bad_read.blocks[0].statements[5] = Statement::WmmaElemRead {
+            src: l(7),
+            idx: 4,
+            dst: l(4),
+        };
+        let err = emit_llvm_ir(&bad_read, gfx942).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmitError::Unsupported(EmitRefusal::FragmentElementIndex {
+                    idx: 4,
+                    elements: 4,
+                    target: t,
+                }) if t == gfx942
+            ),
+            "expected FragmentElementIndex on gfx942 read idx=4, got {err:?}"
+        );
+        let mut bad_write = body;
+        bad_write.blocks[0].statements[6] = Statement::WmmaElemWrite {
+            dst: l(7),
+            idx: 4,
+            value: Operand::Copy(Place::local(l(4))),
+        };
+        let err_w = emit_llvm_ir(&bad_write, gfx942).unwrap_err();
+        assert!(
+            matches!(
+                err_w,
+                EmitError::Unsupported(EmitRefusal::FragmentElementIndex {
+                    idx: 4,
+                    elements: 4,
+                    target: t,
+                }) if t == gfx942
+            ),
+            "expected FragmentElementIndex on gfx942 write idx=4, got {err_w:?}"
+        );
+    }
 }

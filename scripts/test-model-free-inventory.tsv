@@ -178,6 +178,7 @@ poot-codegen	poot-codegen::constant_table	model-free	the_vulkan_module_validates
 poot-codegen	poot-codegen::float_ne	model-free	float_eq_stays_ordered
 poot-codegen	poot-codegen::float_ne	model-free	float_ne_lowers_to_the_unordered_compare
 poot-codegen	poot-codegen::int8_dot_and_wmma	model-free	amdgcn_gfx1151_dot4_and_s8_wmma_compile_to_sudot4_and_wmma_iu8
+poot-codegen	poot-codegen::int8_dot_and_wmma	model-free	cdna_mfma_emits_and_compiles_wave64_bf16_and_f16_and_refuses_elem_idx_out_of_range
 poot-codegen	poot-codegen::int8_dot_and_wmma	model-free	nvptx_dot4_and_s8_wmma_compile_to_dp4a_mma_and_ldmatrix
 poot-codegen	poot-codegen::int8_dot_and_wmma	model-free	spirv_dot4_validates_and_preserves_operand_order
 poot-codegen	poot-codegen::int8_dot_and_wmma	model-free	unsupported_targets_refuse_dot4_and_s8_wmma_with_typed_errors
@@ -2110,6 +2111,7 @@ poot-kernelgen	poot-kernelgen	model-free	reduce::tests::array_sum_probe_rejected
 poot-kernelgen	poot-kernelgen	model-free	reduce::tests::reduce_last_lds_emits_valid_nvptx
 poot-kernelgen	poot-kernelgen	model-free	register_budget::a_held_query_the_planner_refuses_spills
 poot-kernelgen	poot-kernelgen	model-free	register_budget::a_packed_expert_tiling_within_the_held_registers_spills_none
+poot-kernelgen	poot-kernelgen	model-free	register_budget::cdna_mfma_gfx942_compiles_unspilled_and_matches_kir_interpreter
 poot-kernelgen	poot-kernelgen	model-free	register_budget::only_a_body_the_generator_unrolled_carries_the_no_unroll_metadata
 poot-kernelgen	poot-kernelgen	model-free	register_budget::packed_gemv_scalar_activation_merges_to_global_load_b128_on_gfx1151
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_budget_keeps_sm_80_at_its_8_by_8_tile_without_a_spill
@@ -5583,6 +5585,7 @@ poot-rocm-device	poot-rocm-device::parity	device	checkpoint_orientation_projecti
 poot-rocm-device	poot-rocm-device::parity	device	declared_attention_precision_matches_the_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	dense_gemv::the_dense_gemv_meets_tier_2_in_every_lane_and_launch_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	f16_checkpoint_orientation_projection_matches_the_oracle_on_rocm
+poot-rocm-device	poot-rocm-device::parity	device	fragment_matmul_and_prefill_attention_route_to_matrix_core_and_match_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	fused_row_rmsnorm_fast_schedule_matches_eval_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	gqa_decode_matches_the_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	greedy_sample_token_is_exact_on_rocm
@@ -5661,6 +5664,7 @@ poot-rocm-runtime	poot-rocm-runtime	model-free	context::caps_tests::integer_dot_
 poot-rocm-runtime	poot-rocm-runtime	model-free	host_memory::tests::a_host_below_its_floor_leaves_the_device_nothing
 poot-rocm-runtime	poot-rocm-runtime	model-free	host_memory::tests::a_pool_below_the_host_bound_stands
 poot-rocm-runtime	poot-rocm-runtime	model-free	host_memory::tests::the_host_floor_bounds_a_pool_that_reports_more
+poot-rocm-runtime	poot-rocm-runtime	model-free	hsaco::vgpr_granule_tests::kd_vgpr_granule_matches_amdgpu_isa_rules
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::admitted_359_packet_graph_reports_one_successful_production_submission
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::each_chunk_writes_bodies_then_reverse_headers_then_rings
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::empty_replay_has_no_reservation_or_publication

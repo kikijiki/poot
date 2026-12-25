@@ -320,11 +320,13 @@ fn refine_fragment_tiling(
     }
     let launch = caps.gemm_launch();
     let held_registers = |score: WaveTile, out: WaveTile, q: QOperand| -> usize {
-        let acc = ((score.rows * score.cols + out.rows * out.cols) as usize) * 8;
+        let acc = ((score.rows * score.cols + out.rows * out.cols) as usize)
+            * (layout.accumulator_elements() as usize);
         let q_regs = match q {
             QOperand::Staged => 0,
             QOperand::Held => {
                 let per_frag = match layout {
+                    FragmentLayout::Declared(LaneMap::CdnaMfma) => 2,
                     FragmentLayout::Declared(LaneMap::NvptxM16N8K16) => 4,
                     FragmentLayout::Declared(LaneMap::Rdna3) | FragmentLayout::Opaque => 8,
                 };

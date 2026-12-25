@@ -80,17 +80,23 @@ impl Q8_1Schedule {
     pub const fn workgroup_lanes(self) -> usize {
         match self {
             Self::IntMma {
-                waves_m, waves_n, ..
-            } => (waves_m * waves_n * 32) as usize,
+                waves_m,
+                waves_n,
+                layout,
+                ..
+            } => (waves_m * waves_n * layout.subgroup_lanes()) as usize,
             Self::IntDot4 {
                 lanes_m, lanes_n, ..
             } => (lanes_m * lanes_n) as usize,
         }
     }
 
-    /// Whether this schedule uses 32-lane subgroup matrix-fragment collectives.
-    pub const fn uses_fragments(self) -> bool {
-        matches!(self, Self::IntMma { .. })
+    /// Subgroup lane width required when this schedule uses subgroup matrix-fragment collectives.
+    pub(crate) const fn fragment_subgroup_lanes(self) -> Option<u32> {
+        match self {
+            Self::IntMma { layout, .. } => Some(layout.subgroup_lanes()),
+            Self::IntDot4 { .. } => None,
+        }
     }
 
     /// Static LDS bytes required for `format` under this schedule (`W_lds + A_codes_lds + A_meta_lds`),
@@ -113,10 +119,11 @@ impl Q8_1Schedule {
                 layout,
                 ..
             } => {
-                let acc_regs = frag_rows * frag_cols * 8;
+                let acc_regs = frag_rows * frag_cols * layout.accumulator_elements();
                 let op_regs = match layout {
                     LaneMap::Rdna3 => 4,
                     LaneMap::NvptxM16N8K16 => 2,
+                    LaneMap::CdnaMfma => 1,
                 };
                 acc_regs * 2 + (frag_rows + frag_cols) * op_regs
             }

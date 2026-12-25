@@ -179,6 +179,22 @@ impl Workgroup<'_> {
                         }
                     }
                 }
+                LaneMap::CdnaMfma => {
+                    // Wave64 CDNA MFMA 16x16x16: group = lane / 16 (0..4), rc = lane % 16 (0..16),
+                    // 1 word of 4 signed bytes at k = 4 * group + byte.
+                    let group = lane_in_sub / 16;
+                    let rc = lane_in_sub % 16;
+                    let word = lane_words[0];
+                    for byte in 0..4 {
+                        let k = group * 4 + byte;
+                        let v = ((word >> (byte * 8)) & 0xff) as i8;
+                        let (row, col) = match which {
+                            WmmaMat::A => (rc, k),
+                            WmmaMat::B => (k, rc),
+                        };
+                        elements[row * 16 + col] = Scalar::I32(i32::from(v));
+                    }
+                }
             }
         }
         let tile = Tile {
@@ -525,25 +541,35 @@ impl Workgroup<'_> {
         lane_map: LaneMap,
     ) -> Result<(), Fault> {
         let tile = fragment_of(lane, src)?;
-        let in_wave = lane.local_id[0] % crate::COLLECTIVE_LANES;
-        let idx = u32::from(idx);
-        let (row, col) = match lane_map {
-            LaneMap::Rdna3 => {
-                let (r, c) = crate::accumulator_map::position(in_wave, idx);
-                (r as usize, c as usize)
-            }
-            LaneMap::NvptxM16N8K16 => {
-                let group = in_wave / 4;
-                let tid = in_wave % 4;
-                let half = idx / 4;
-                let in_half = idx % 4;
-                let r = group + (in_half / 2) * 8;
-                let c = half * 8 + tid * 2 + (in_half % 2);
-                (r as usize, c as usize)
-            }
-        };
+        let (row, col) = accumulator_coord(lane.local_id[0], idx, lane_map)?;
         let scalar = tile.at(row, col)?;
         lane.locals[dst.index as usize] = Some(Value::Scalar(scalar));
+        Ok(())
+    }
+
+    /// `WmmaElemWrite`: overwrite one lane-owned accumulator element under `lane_map`.
+    pub(super) fn wmma_elem_write(
+        &self,
+        lane: &mut Lane,
+        dst: Local,
+        idx: u8,
+        value: &Operand,
+        lane_map: LaneMap,
+    ) -> Result<(), Fault> {
+        let scalar = self.scalar_operand(lane, value)?;
+        let (row, col) = accumulator_coord(lane.local_id[0], idx, lane_map)?;
+        let Some(Value::Fragment(tile)) = &mut lane.locals[dst.index as usize] else {
+            return Err(Fault::Uninitialized {
+                what: "fragment local",
+                index: dst.index as usize,
+            });
+        };
+        if row >= tile.rows || col >= tile.cols {
+            return Err(Fault::IllTyped {
+                invariant: "a fragment operand has the wrong extents",
+            });
+        }
+        tile.elements[row * tile.cols + col] = scalar;
         Ok(())
     }
 
@@ -579,6 +605,37 @@ fn tile_cell(start: Cell, row: usize, col: usize, stride: u32) -> Result<Cell, F
         Cell::Private { local, .. } => Cell::Private { local, index },
         Cell::Buffer { param, .. } => Cell::Buffer { param, index },
         Cell::Local(local) => Cell::Local(local),
+    })
+}
+
+/// Map `(local_x, idx)` to `(row, col)` of a 16x16 accumulator fragment under `lane_map`.
+fn accumulator_coord(local_x: u32, idx: u8, lane_map: LaneMap) -> Result<(usize, usize), Fault> {
+    let in_wave = local_x % lane_map.subgroup_lanes();
+    let idx_u32 = u32::from(idx);
+    if idx_u32 >= lane_map.accumulator_elements() {
+        return Err(Fault::IllTyped {
+            invariant: "accumulator element index exceeds the lane map's elements per lane",
+        });
+    }
+    Ok(match lane_map {
+        LaneMap::Rdna3 => {
+            let (r, c) = crate::accumulator_map::position(in_wave, idx_u32);
+            (r as usize, c as usize)
+        }
+        LaneMap::NvptxM16N8K16 => {
+            let group = in_wave / 4;
+            let tid = in_wave % 4;
+            let half = idx_u32 / 4;
+            let in_half = idx_u32 % 4;
+            let r = group + (in_half / 2) * 8;
+            let c = half * 8 + tid * 2 + (in_half % 2);
+            (r as usize, c as usize)
+        }
+        LaneMap::CdnaMfma => {
+            let group = in_wave / 16;
+            let rc = in_wave % 16;
+            ((4 * group + idx_u32) as usize, rc as usize)
+        }
     })
 }
 

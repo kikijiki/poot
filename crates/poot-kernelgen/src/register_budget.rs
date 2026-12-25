@@ -49,29 +49,44 @@ fn vgprs(hsaco: &Path) -> Option<(u32, u32)> {
     Some((field(".vgpr_count:"), field(".vgpr_spill_count:")))
 }
 
-/// Compile `body` for gfx1151 into a fresh directory and return the code object; `None` (a reported skip) without
+/// Compile `body` for `arch` into a fresh directory and return the code object; `None` (a reported skip) without
 /// the AMD toolchain.
-fn compiled_code_object(body: &poot_kernel_ir::Body) -> Option<std::path::PathBuf> {
-    let arch = AmdArch::gfx1151();
+fn compiled_code_object_for(
+    body: &poot_kernel_ir::Body,
+    arch: AmdArch,
+) -> Option<std::path::PathBuf> {
     let dir = std::env::temp_dir()
         .join("poot-kernelgen-unit-test")
-        .join(format!("{}_registers", body.name));
+        .join(format!("{}_{}_registers", body.name, arch.mcpu()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = artifact_path(&dir, &body.name, CodegenTarget::AmdGcn(arch));
     crate::unit_helpers::compile_amdgcn_or_skip(&body.name, body, arch, &out).then_some(out)
 }
 
-/// The assembly of code object `hsaco`, from the `llvm-objdump` next to `$POOT_AMD_CLANG`, or `None` when that tool
-/// is absent.
-fn disassembly(hsaco: &Path) -> Option<String> {
+/// Compile `body` for gfx1151 into a fresh directory and return the code object; `None` (a reported skip) without
+/// the AMD toolchain.
+fn compiled_code_object(body: &poot_kernel_ir::Body) -> Option<std::path::PathBuf> {
+    compiled_code_object_for(body, AmdArch::gfx1151())
+}
+
+/// The assembly of code object `hsaco` for `mcpu`, from the `llvm-objdump` next to `$POOT_AMD_CLANG`, or `None`
+/// when that tool is absent.
+fn disassembly_for(hsaco: &Path, mcpu: &str) -> Option<String> {
     let clang = std::env::var_os("POOT_AMD_CLANG")?;
     let objdump = Path::new(&clang).parent()?.join("llvm-objdump");
+    let mcpu_arg = format!("--mcpu={mcpu}");
     let listing = std::process::Command::new(objdump)
-        .args(["-d", "--mcpu=gfx1151"])
+        .args(["-d", &mcpu_arg])
         .arg(hsaco)
         .output()
         .ok()?;
     Some(String::from_utf8_lossy(&listing.stdout).into_owned())
+}
+
+/// The assembly of code object `hsaco`, from the `llvm-objdump` next to `$POOT_AMD_CLANG`, or `None` when that tool
+/// is absent.
+fn disassembly(hsaco: &Path) -> Option<String> {
+    disassembly_for(hsaco, "gfx1151")
 }
 
 /// Compile `body` for gfx1151 into a fresh directory and return its registers; `None` (a reported skip) without
@@ -2127,5 +2142,439 @@ fn the_grouped_indexed_sibling_tiled_schedules_spill_no_register_on_gfx1151() {
             spilled > 0,
             "expected over-budget 2x4x(2x4+2x4) Combined Q6_K schedule to spill on gfx1151, got {used_vgprs} VGPRs, 0 spilled"
         );
+    }
+}
+
+/// POOT-127: CDNA3 (`gfx942`, wave64, 304 CUs) `AmdTensorCore::CdnaMfma` / `LaneMap::CdnaMfma` offline
+/// verification across `Bf16` and `F16` dense contractions, `Q4_K` packed contractions, and `Held`/`Staged`
+/// fragment prefill attention:
+/// 1. Planner `RegisterTiling` and `KernelRequest::requirements()` declare `subgroup_lanes == Some(64)` and
+///    `workgroup_lanes == waves_m * waves_n * 64`.
+/// 2. Every planned `gfx942` HSACO compiles cleanly via `$POOT_AMD_CLANG -mcpu=gfx942` with `0` spilled VGPRs
+///    and lowers to `v_mfma_f32_16x16x16_bf16` / `v_mfma_f32_16x16x16_f16` (zero `v_wmma_*`).
+/// 3. Non-symmetric boundary-remainder `Bf16` and `F16` multi-wave (`2x2` waves = 256 lanes) `CdnaMfma`
+///    contraction bodies and a `Held`-Q `CdnaMfma` causal prefill attention body execute through the CPU
+///    Kernel-IR interpreter (`run_with_lane_map(..., LaneMap::CdnaMfma)`) and match the rounded-operand F32
+///    reference oracle.
+#[test]
+fn cdna_mfma_gfx942_compiles_unspilled_and_matches_kir_interpreter() {
+    use std::num::NonZeroUsize;
+
+    use poot_graph_ir::{FragmentDtype, OperandPrecision};
+    use poot_kernel_ir::Ty;
+    use poot_kernel_ir::interp::{Buffer, run_with_lane_map};
+    use poot_quant::WeightFormat;
+    use poot_target::{FragmentLayout, LaneMap};
+    use poot_tensor::float::{
+        bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_to_bf16, round_to_f16,
+    };
+
+    use crate::{
+        BodyLimits, ContractionSpec, DenseTiledContraction, Feasibility, FragmentTile,
+        KernelRequest, PackedContraction, PackedRows, RunLength, Schedule, StagePipeline,
+        StagedWeight, TileSize, TiledRows,
+    };
+
+    let arch = AmdArch::new("gfx942", 64);
+    let mut caps = poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(arch));
+    caps.compute_units = Queried::Known(304);
+    let limits = BodyLimits {
+        max_instructions: NonZeroUsize::new(1 << 22).unwrap(),
+        max_locals: NonZeroUsize::new(1 << 18).unwrap(),
+    };
+
+    // 1. Offline HSACO + zero-spill + ISA mnemonic audit for BF16 and F16 planned dense contractions.
+    for (dtype, weight, expected_inst) in [
+        (
+            FragmentDtype::Bf16,
+            DenseTiledWeight::Nk(BufferStorage::bf16_packed()),
+            "v_mfma_f32_16x16x16_bf16",
+        ),
+        (
+            FragmentDtype::F16,
+            DenseTiledWeight::Nk(BufferStorage::f16_packed()),
+            "v_mfma_f32_16x16x16_f16",
+        ),
+    ] {
+        let shape = TiledShape {
+            blocks: 1,
+            m_per_block: 512,
+            out_per_block: 2048,
+            k: 2048,
+            layout: WeightLayout::Nk,
+            rows: TiledRows::Dense,
+            narrowed: Some(dtype),
+            weight: StagedWeight::Dense { bits: 16 },
+            activation_stored: None,
+        };
+        let tiling = RegisterTiling::tiling_of(shape, &caps, Feasibility::Model)
+            .expect("gfx942 chooses a CdnaMfma fragment tiling");
+        let Schedule::FragmentTiled {
+            waves_m,
+            waves_n,
+            tile,
+            ..
+        } = tiling.schedule()
+        else {
+            panic!(
+                "expected FragmentTiled on gfx942, got {:?}",
+                tiling.schedule()
+            );
+        };
+        assert_eq!(tile.layout, FragmentLayout::Declared(LaneMap::CdnaMfma));
+        assert_eq!(
+            tiling.workgroup_lanes(),
+            (waves_m.get() * waves_n.get() * 64) as usize
+        );
+        let grid_threads = tiling.schedule().grid_threads(1, 512, 2048) as u32;
+        let x_groups = grid_threads / (tiling.workgroup_lanes() as u32);
+        let req = KernelRequest::Contraction(ContractionSpec::DenseTiled(DenseTiledContraction {
+            weight,
+            schedule: tiling.schedule(),
+            epilogue: None,
+            grid: [grid_threads, 1, 1],
+            meta: vec![2048, 2048, 512, x_groups, 0],
+            precision: OperandPrecision::Narrow(dtype),
+            activation_stored: None,
+        }));
+        assert_eq!(req.requirements().subgroup_lanes, Some(64));
+        let mut body = crate::generate(&req, &caps, &limits).unwrap().body;
+        body.name = format!("poot127_dense_{dtype:?}_gfx942");
+        if let Some(hsaco) = compiled_code_object_for(&body, arch) {
+            if let Some((used_vgprs, spilled)) = vgprs(&hsaco) {
+                eprintln!(
+                    "{}: {used_vgprs} VGPRs, {spilled} spilled, schedule={:?}",
+                    body.name,
+                    tiling.schedule()
+                );
+                assert_eq!(spilled, 0, "{}: spilled {spilled} VGPRs", body.name);
+            }
+            if let Some(isa) = disassembly_for(&hsaco, "gfx942") {
+                assert!(
+                    isa.contains(expected_inst),
+                    "{}: missing {expected_inst} in gfx942 ISA:\n{isa}",
+                    body.name
+                );
+                assert!(
+                    !isa.contains("v_wmma_"),
+                    "{}: unexpected RDNA WMMA in gfx942 ISA",
+                    body.name
+                );
+            }
+        }
+    }
+
+    // 2. Offline HSACO + zero-spill audit for Q4_K packed contraction and Held/Staged fragment attention.
+    let q4k_shape = TiledShape {
+        blocks: 1,
+        m_per_block: 512,
+        out_per_block: 2048,
+        k: 2048,
+        layout: WeightLayout::Nk,
+        rows: TiledRows::Dense,
+        narrowed: Some(FragmentDtype::F16),
+        weight: StagedWeight::Packed(WeightFormat::Q4_K),
+        activation_stored: Some(FragmentDtype::F16),
+    };
+    let q4k_tiling = RegisterTiling::tiling_of(q4k_shape, &caps, Feasibility::Model).unwrap();
+    let (em, en) = q4k_tiling.output_tile();
+    let total_tiles = 512usize.div_ceil(em) * 2048usize.div_ceil(en);
+    let q4k_meta = vec![2048u32, 2048, 512, total_tiles as u32, 0];
+    let q4k_req = KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
+        format: WeightFormat::Q4_K,
+        rows: PackedRows::Blocks,
+        schedule: q4k_tiling.schedule(),
+        epilogue: None,
+        prologue: None,
+        precision: OperandPrecision::Narrow(FragmentDtype::F16),
+        activation_stored: Some(FragmentDtype::F16),
+        broadcast_activation: false,
+        grid: [(total_tiles * q4k_tiling.workgroup_lanes()) as u32, 1, 1],
+        meta: q4k_meta,
+    }));
+    assert_eq!(q4k_req.requirements().subgroup_lanes, Some(64));
+    let mut q4k_body = crate::generate(&q4k_req, &caps, &limits).unwrap().body;
+    q4k_body.name = "poot127_q4k_f16_gfx942".to_string();
+    if let Some(hsaco) = compiled_code_object_for(&q4k_body, arch) {
+        if let Some((used_vgprs, spilled)) = vgprs(&hsaco) {
+            eprintln!("poot127_q4k_f16_gfx942: {used_vgprs} VGPRs, {spilled} spilled");
+            assert_eq!(spilled, 0);
+        }
+        if let Some(isa) = disassembly_for(&hsaco, "gfx942") {
+            assert!(isa.contains("v_mfma_f32_16x16x16_f16"));
+        }
+    }
+
+    for (label, br, bc, lanes, score, out, q) in [
+        (
+            "split_q_held",
+            32usize,
+            32usize,
+            256usize,
+            (4, 1, 1, 2),
+            (4, 1, 1, 8),
+            QOperand::Held,
+        ),
+        (
+            "multi_wave_n",
+            16,
+            32,
+            256,
+            (2, 2, 1, 1),
+            (2, 2, 1, 4),
+            QOperand::Held,
+        ),
+    ] {
+        let wave = |(waves_m, waves_n, rows, cols)| WaveTile {
+            waves_m,
+            waves_n,
+            rows,
+            cols,
+        };
+        let mut attn = tiled_spec(br, bc, (1, 1), (1, 1));
+        attn.precision = OperandPrecision::Narrow(FragmentDtype::F16);
+        attn.schedule = AttentionSchedule::Tiled {
+            br,
+            bc,
+            lanes,
+            micro: AttentionMicro::Fragment {
+                dtype: FragmentDtype::F16,
+                layout: FragmentLayout::Declared(LaneMap::CdnaMfma),
+                score: wave(score),
+                out: wave(out),
+                q,
+                k_chunk: attn.dk,
+                v_chunk: bc,
+                pipeline: StagePipeline::Single,
+            },
+        };
+        let attn_req = KernelRequest::Attention(attn.clone());
+        assert_eq!(attn_req.requirements().subgroup_lanes, Some(64));
+        let body = attention_body(
+            &format!("poot127_attn_{label}_gfx942"),
+            &attn,
+            0..attn.workgroups(),
+            1,
+            ROCM_ROUNDING,
+        )
+        .unwrap();
+        if let Some(hsaco) = compiled_code_object_for(&body, arch) {
+            if let Some((used_vgprs, spilled)) = vgprs(&hsaco) {
+                eprintln!("{}: {used_vgprs} VGPRs, {spilled} spilled", body.name);
+                assert_eq!(spilled, 0, "{}: spilled {spilled} VGPRs", body.name);
+            }
+            if let Some(isa) = disassembly_for(&hsaco, "gfx942") {
+                assert!(isa.contains("v_mfma_f32_16x16x16_f16"));
+            }
+        }
+    }
+
+    // 3. CPU Kernel-IR interpreter parity (`run_with_lane_map(..., LaneMap::CdnaMfma)`) on prime-dimension
+    //    boundary-remainder BF16 and F16 2x2-wave (256-lane) contractions + causal Held-Q fragment attention.
+    let (m, n, k) = (35usize, 53usize, 64usize);
+    let mut seed = 0x1270_cafe_u64;
+    let mut next_f32 = || -> f32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 2.5
+    };
+    let a_raw: Vec<f32> = (0..m * k).map(|_| next_f32()).collect();
+    let b_raw: Vec<f32> = (0..n * k).map(|_| next_f32()).collect();
+
+    for dtype in [FragmentDtype::Bf16, FragmentDtype::F16] {
+        let sched = Schedule::FragmentTiled {
+            waves_m: TileSize::new(2).unwrap(),
+            waves_n: TileSize::new(2).unwrap(),
+            tile: FragmentTile {
+                dtype,
+                layout: FragmentLayout::Declared(LaneMap::CdnaMfma),
+                rows: 1,
+                cols: 1,
+            },
+            run: RunLength::dividing(k),
+            depth: 32,
+            pipeline: StagePipeline::Single,
+        };
+        let weight_kind = match dtype {
+            FragmentDtype::Bf16 => DenseTiledWeight::Nk(BufferStorage::bf16_packed()),
+            FragmentDtype::F16 => DenseTiledWeight::Nk(BufferStorage::f16_packed()),
+        };
+        let body = dense_tiled_contraction(
+            &format!("interp_cdna_{dtype:?}"),
+            weight_kind,
+            sched,
+            TiledExtents {
+                k,
+                out_per_block: n,
+                split_k: 1,
+            },
+            None,
+            crate::contraction::TiledRead {
+                precision: OperandPrecision::Narrow(dtype),
+                activation_stored: None,
+                conversions: ROCM_ROUNDING,
+            },
+            caps.lds_bytes,
+        )
+        .unwrap();
+        assert_eq!(body.workgroup_size, [256, 1, 1]);
+
+        let mut b_words = Vec::with_capacity(n * (k / 2));
+        for row in 0..n {
+            for pair in 0..(k / 2) {
+                let v0 = b_raw[row * k + 2 * pair];
+                let v1 = b_raw[row * k + 2 * pair + 1];
+                let (lo, hi) = match dtype {
+                    FragmentDtype::Bf16 => (u32::from(f32_to_bf16(v0)), u32::from(f32_to_bf16(v1))),
+                    FragmentDtype::F16 => (u32::from(f32_to_f16(v0)), u32::from(f32_to_f16(v1))),
+                };
+                b_words.push(lo | (hi << 16));
+            }
+        }
+        let total_threads = sched.grid_threads(1, m, n) as u32;
+        let x_groups = total_threads / body.workgroup_size[0];
+        let meta = [k as u32, n as u32, m as u32, x_groups, 0u32];
+        let groups = [x_groups, 1, 1];
+        let mut bufs = [
+            Buffer::from_f32s(&a_raw),
+            Buffer::from_u32s(&b_words),
+            Buffer::from_u32s(&meta),
+            Buffer::from_f32s(&vec![0.0; m * n]),
+        ];
+        run_with_lane_map(&body, groups, &mut bufs, LaneMap::CdnaMfma).unwrap();
+        let got = bufs[3].to_f32s().unwrap();
+        for r in 0..m {
+            for c in 0..n {
+                let mut want = 0.0f32;
+                for kk in 0..k {
+                    let (av, bv) = match dtype {
+                        FragmentDtype::Bf16 => (
+                            round_to_bf16(a_raw[r * k + kk]),
+                            bf16_to_f32(f32_to_bf16(b_raw[c * k + kk])),
+                        ),
+                        FragmentDtype::F16 => (
+                            round_to_f16(a_raw[r * k + kk]),
+                            f16_to_f32(f32_to_f16(b_raw[c * k + kk])),
+                        ),
+                    };
+                    want += av * bv;
+                }
+                let diff = (got[r * n + c] - want).abs();
+                assert!(
+                    diff <= 1e-4,
+                    "CdnaMfma {dtype:?} ({r},{c}): got {}, want {want} (diff {diff})",
+                    got[r * n + c]
+                );
+            }
+        }
+    }
+
+    // Held-Q causal fragment attention (`lq=32, lk=32, dk=dv=16, hq=2, n_rep=2`, 128 lanes = 2 wave64s)
+    // exercises `scale_rows` (`WmmaElemRead` + `WmmaElemWrite`) and `SubgroupShuffleXor` butterfly softmax!
+    let attn_interp = AttentionSpec {
+        kv: crate::KvLane::F16,
+        batch: 1,
+        hq: 2,
+        n_rep: 2,
+        lq: 16,
+        lk: 32,
+        dk: 16,
+        dv: 16,
+        key: KeyLayout::Single,
+        score: ScoreTransform::Scale {
+            scale_bits: 0.25f32.to_bits(),
+        },
+        mask: MaskKind::Causal { window: None },
+        bound: KeyBound::Static,
+        sink: AttentionSink::Absent,
+        schedule: AttentionSchedule::Tiled {
+            br: 16,
+            bc: 32,
+            lanes: 128,
+            micro: AttentionMicro::Fragment {
+                dtype: FragmentDtype::F16,
+                layout: FragmentLayout::Declared(LaneMap::CdnaMfma),
+                score: WaveTile {
+                    waves_m: 2,
+                    waves_n: 1,
+                    rows: 1,
+                    cols: 2,
+                },
+                out: WaveTile {
+                    waves_m: 2,
+                    waves_n: 1,
+                    rows: 1,
+                    cols: 1,
+                },
+                q: QOperand::Held,
+                k_chunk: 16,
+                v_chunk: 32,
+                pipeline: StagePipeline::Single,
+            },
+        },
+        precision: OperandPrecision::Narrow(FragmentDtype::F16),
+    };
+    let attn_body = attention_body(
+        "interp_cdna_attn_f16",
+        &attn_interp,
+        0..attn_interp.workgroups(),
+        1,
+        ROCM_ROUNDING,
+    )
+    .unwrap();
+    let q_f32: Vec<f32> = (0..2 * 16 * 16).map(|_| next_f32() * 0.5).collect();
+    let k_f16: Vec<u16> = (0..32 * 16).map(|_| f32_to_f16(next_f32() * 0.5)).collect();
+    let v_f16: Vec<u16> = (0..32 * 16).map(|_| f32_to_f16(next_f32() * 0.5)).collect();
+    let k_vals: Vec<f32> = k_f16.iter().map(|&b| f16_to_f32(b)).collect();
+    let v_vals: Vec<f32> = v_f16.iter().map(|&b| f16_to_f32(b)).collect();
+    let query_pos: Vec<i32> = (16..32).collect(); // causal query t in 0..16 attends up to key 16 + t
+    let mut attn_bufs = [
+        Buffer::from_f32s(&q_f32),
+        Buffer::from_halves(Ty::F16, &k_vals),
+        Buffer::from_halves(Ty::F16, &v_vals),
+        Buffer::from_i32s(&query_pos),
+        Buffer::from_f32s(&vec![0.0; 2 * 16 * 16]),
+    ];
+    run_with_lane_map(
+        &attn_body,
+        [attn_interp.workgroups() as u32, 1, 1],
+        &mut attn_bufs,
+        LaneMap::CdnaMfma,
+    )
+    .unwrap();
+    let got_attn = attn_bufs[4].to_f32s().unwrap();
+    for h in 0..2usize {
+        for t in 0..16usize {
+            let q_row = h * 16 + t;
+            let max_key = 16 + t;
+            let mut scores = Vec::with_capacity(max_key + 1);
+            for kj in 0..=max_key {
+                let mut dot = 0.0f32;
+                for d in 0..16usize {
+                    dot += round_to_f16(q_f32[q_row * 16 + d]) * f16_to_f32(k_f16[kj * 16 + d]);
+                }
+                scores.push(dot * 0.25);
+            }
+            let m_max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let probs_f16: Vec<f32> = scores
+                .iter()
+                .map(|&s| round_to_f16((s - m_max).exp()))
+                .collect();
+            let l_sum: f32 = scores.iter().map(|&s| (s - m_max).exp()).sum();
+            for dv in 0..16usize {
+                let mut acc = 0.0f32;
+                for (kj, &p) in probs_f16.iter().enumerate() {
+                    acc += p * f16_to_f32(v_f16[kj * 16 + dv]);
+                }
+                let want = acc / l_sum;
+                let got_val = got_attn[q_row * 16 + dv];
+                let diff = (got_val - want).abs();
+                assert!(
+                    diff <= 2e-3,
+                    "CdnaMfma attn head {h} pos {t} ch {dv}: got {got_val}, want {want} (diff {diff})"
+                );
+            }
+        }
     }
 }

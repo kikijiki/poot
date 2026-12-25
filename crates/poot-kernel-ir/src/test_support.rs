@@ -80,15 +80,7 @@ pub fn e4m3fn_encode_kernel() -> Body {
         ld(Ty::F32, false),
         ld(Ty::U32, false),
     ];
-    let (input, output, i, len, in_bounds, source, encoded) = (
-        local(1),
-        local(2),
-        local(3),
-        local(4),
-        local(5),
-        local(6),
-        local(7),
-    );
+    let [input, output, i, len, in_bounds, source, encoded] = [1, 2, 3, 4, 5, 6, 7].map(local);
     let blocks = vec![
         BasicBlock {
             statements: vec![],
@@ -147,16 +139,7 @@ pub fn vadd_loop_kernel() -> Body {
         ld(Ty::F32, false),
         ld(Ty::Usize, false),
     ];
-    let (a, b, c, i, len, cmp, sum, i_new) = (
-        local(1),
-        local(2),
-        local(3),
-        local(4),
-        local(5),
-        local(6),
-        local(7),
-        local(8),
-    );
+    let [a, b, c, i, len, cmp, sum, i_new] = [1, 2, 3, 4, 5, 6, 7, 8].map(local);
 
     let bb0 = BasicBlock {
         statements: vec![
@@ -230,26 +213,9 @@ pub fn gemv_loop_kernel(m: usize, k: usize) -> Body {
         ld(Ty::Usize, false),        // 15 j_new
         ld(Ty::Usize, false),        // 16 i_new
     ];
-    let (mat, vec_, out, i, i_lt, acc, j, j_lt) = (
-        local(1),
-        local(2),
-        local(3),
-        local(4),
-        local(5),
-        local(6),
-        local(7),
-        local(8),
-    );
-    let (base, aidx, va, vb, prod, acc_new, j_new, i_new) = (
-        local(9),
-        local(10),
-        local(11),
-        local(12),
-        local(13),
-        local(14),
-        local(15),
-        local(16),
-    );
+    let [mat, vec_, out, i, i_lt, acc, j, j_lt] = [1, 2, 3, 4, 5, 6, 7, 8].map(local);
+    let [base, aidx, va, vb, prod, acc_new, j_new, i_new] =
+        [9, 10, 11, 12, 13, 14, 15, 16].map(local);
     let cu = |x: usize| Operand::Const(Constant::Usize(x as u64));
     let cp = Place::local;
     let bin = |op, x, y| Rvalue::BinaryOp(op, x, y);

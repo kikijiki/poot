@@ -722,6 +722,7 @@ impl Body {
                 dst,
             } => {
                 let expected = match layout {
+                    LaneMap::CdnaMfma => 1,
                     LaneMap::NvptxM16N8K16 => 2,
                     LaneMap::Rdna3 => 4,
                 };

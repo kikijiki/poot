@@ -589,12 +589,7 @@ impl Workgroup<'_> {
         states: &mut [LaneState],
     ) -> Result<(), (u32, Site, Fault)> {
         let [wx, ..] = self.body.workgroup_size;
-        let run_of = |id: usize| {
-            (
-                id / wx as usize,
-                (id % wx as usize) / COLLECTIVE_LANES as usize,
-            )
-        };
+        let run_of = |id: usize, width: usize| (id / wx as usize, (id % wx as usize) / width);
         let mut resolved = vec![false; states.len()];
         for first in 0..states.len() {
             if resolved[first] {
@@ -603,9 +598,21 @@ impl Workgroup<'_> {
             let LaneState::Collective(pending) = states[first] else {
                 continue;
             };
+            let stmt_here =
+                &self.body.blocks[lanes[first].block].statements[lanes[first].statement];
+            let width = match pending {
+                Pending::Shuffle { .. } => COLLECTIVE_LANES as usize,
+                Pending::Fragment => match stmt_here {
+                    Statement::WmmaPackS8 { layout, .. } => layout.subgroup_lanes() as usize,
+                    _ => self
+                        .lane_map
+                        .map_or(COLLECTIVE_LANES, LaneMap::subgroup_lanes)
+                        as usize,
+                },
+            };
             let at = |lane: &Lane| (lane.block, lane.statement);
             let run: Vec<usize> = (0..states.len())
-                .filter(|&id| run_of(id) == run_of(first))
+                .filter(|&id| run_of(id, width) == run_of(first, width))
                 .collect();
             for &id in &run {
                 let why = match states[id] {
@@ -678,15 +685,21 @@ impl Workgroup<'_> {
         run: &[usize],
     ) -> Result<(), (u32, Site, Fault)> {
         let first = run[0];
-        if run.len() != COLLECTIVE_LANES as usize {
+        let body = self.body;
+        let statement = &body.blocks[lanes[first].block].statements[lanes[first].statement];
+        let expected_lanes = match statement {
+            Statement::WmmaPackS8 { layout, .. } => layout.subgroup_lanes() as usize,
+            _ => self
+                .lane_map
+                .map_or(COLLECTIVE_LANES, LaneMap::subgroup_lanes) as usize,
+        };
+        if run.len() != expected_lanes {
             return Err(divergent(
                 first,
                 &lanes[first],
                 "the workgroup does not hold the whole collective",
             ));
         }
-        let body = self.body;
-        let statement = &body.blocks[lanes[first].block].statements[lanes[first].statement];
         if let Statement::WmmaLoad { tile, .. } | Statement::WmmaStore { tile, .. } = statement {
             let mut named = None;
             for &id in run {
@@ -1112,9 +1125,12 @@ impl Workgroup<'_> {
                     statement: "WmmaElemRead",
                 }),
             },
-            Statement::WmmaElemWrite { .. } => Err(Fault::Unsupported {
-                statement: "WmmaElemWrite",
-            }),
+            Statement::WmmaElemWrite { dst, idx, value } => match self.lane_map {
+                Some(lane_map) => self.wmma_elem_write(lane, *dst, *idx, value, lane_map),
+                None => Err(Fault::Unsupported {
+                    statement: "WmmaElemWrite",
+                }),
+            },
         }
     }
 

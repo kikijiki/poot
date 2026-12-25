@@ -134,6 +134,7 @@ mod aie_fragments;
 mod async_copy;
 mod core;
 mod memory;
+mod mfma;
 mod subgroup;
 mod targets;
 mod value;

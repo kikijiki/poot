@@ -33,8 +33,8 @@ pub use access::ArgAccess;
 pub use aie::{AIE_TRANSFER_BYTES, AieCaps, AieElement, AieTargetId, RegionLimits};
 pub use kernel_compiler::KernelCompiler;
 pub use matrix::{
-    CooperativeMatrixConfig, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape,
-    IntFragmentConfig, LaneMap, MatrixUnits, OperandNarrowing, RoundingConversions,
+    AmdTensorCore, CooperativeMatrixConfig, FragmentConfig, FragmentDtype, FragmentLayout,
+    FragmentShape, IntFragmentConfig, LaneMap, MatrixUnits, OperandNarrowing, RoundingConversions,
 };
 pub use memory::{
     LinkCalibration, LinkCost, MemoryDomain, MemoryTopology, PciAddress, ShareMechanism,
@@ -166,13 +166,15 @@ impl std::fmt::Debug for GfxCode {
     }
 }
 
-/// An AMD GPU codegen target: the `-mcpu` gfx code plus wavefront size and matrix units. Derived
-/// at runtime from the HSA-reported ISA name and wavefront size ([`AmdArch::from_isa_name`]).
+/// An AMD GPU codegen target: the `-mcpu` gfx code plus wavefront size and matrix-unit family.
+/// Derived at runtime from the HSA-reported ISA name and wavefront size ([`AmdArch::from_isa_name`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct AmdArch {
     gfx: GfxCode,
     /// Wavefront size (32 or 64), from the runtime-detected value.
     pub wave: u32,
+    /// Hardware matrix-core family lowered for this `(gfx, wave)` pair.
+    pub tensor_core: AmdTensorCore,
 }
 
 /// Error classifying a runtime ISA name into an [`AmdArch`].
@@ -187,15 +189,12 @@ pub enum ArchError {
 }
 
 impl AmdArch {
-    /// The gfx1151 (Strix Halo, Radeon 8060S) descriptor: RDNA3.5, wave32.
+    /// The gfx1151 (Strix Halo, Radeon 8060S) descriptor: RDNA3.5, wave32, WMMA 16x16x16.
     pub fn gfx1151() -> Self {
-        AmdArch {
-            gfx: GfxCode::new("gfx1151"),
-            wave: 32,
-        }
+        Self::new("gfx1151", 32)
     }
 
-    /// The `-mcpu` string, e.g. `"gfx1151"`.
+    /// The `-mcpu` string, e.g. `"gfx1151"` or `"gfx942"`.
     pub fn mcpu(&self) -> &str {
         self.gfx.as_str()
     }
@@ -205,6 +204,7 @@ impl AmdArch {
         AmdArch {
             gfx: GfxCode::new(gfx),
             wave,
+            tensor_core: AmdTensorCore::from_gfx(gfx, wave),
         }
     }
 

@@ -408,8 +408,9 @@ pub enum KernelRequest {
 impl KernelRequest {
     /// What this request's kernel needs from the device beyond its body (see [`KernelRequirements`]).
     pub fn requirements(&self) -> KernelRequirements {
-        // A fragment schedule runs matrix-fragment collectives over subgroups of `FRAGMENT_LANES` lanes
-        // (POOT-1436, POOT-1437); every other generated request uses no subgroup collective.
+        // A fragment schedule runs matrix-fragment collectives over subgroups of its layout's width
+        // (`32` on wave32 WMMA/MMA/coopmat, `64` on wave64 CDNA MFMA); every other generated request uses
+        // no subgroup collective.
         let contraction = match self {
             Self::Contraction(ContractionSpec::DenseTiled(spec)) => Some(spec.schedule),
             Self::Contraction(ContractionSpec::Packed(spec)) => Some(spec.schedule),
@@ -417,21 +418,19 @@ impl KernelRequest {
             Self::Contraction(ContractionSpec::SiblingTiled(spec)) => Some(spec.schedule),
             _ => None,
         };
-        let fragments = matches!(contraction, Some(Schedule::FragmentTiled { .. }))
-            || matches!(
-                self,
-                Self::Contraction(ContractionSpec::PackedQ8_1(spec))
-                    if spec.schedule.uses_fragments()
-            )
-            || match self {
-                Self::Attention(spec) => spec.uses_fragments(),
-                Self::AttentionRows(rows) => rows.spec.uses_fragments(),
-                Self::DeltaChunk(_) => true,
-                _ => false,
-            };
-        KernelRequirements {
-            subgroup_lanes: fragments.then_some(crate::microtile::FRAGMENT_LANES as u32),
-        }
+        let subgroup_lanes = match contraction {
+            Some(Schedule::FragmentTiled { tile, .. }) => Some(tile.layout.subgroup_lanes()),
+            _ => match self {
+                Self::Contraction(ContractionSpec::PackedQ8_1(spec)) => {
+                    spec.schedule.fragment_subgroup_lanes()
+                }
+                Self::Attention(spec) => spec.fragment_subgroup_lanes(),
+                Self::AttentionRows(rows) => rows.spec.fragment_subgroup_lanes(),
+                Self::DeltaChunk(_) => Some(poot_kernel_ir::COLLECTIVE_LANES),
+                _ => None,
+            },
+        };
+        KernelRequirements { subgroup_lanes }
     }
 
     /// A human-readable name for this kernel: family, form and, for a dense contraction, its storage, launch and

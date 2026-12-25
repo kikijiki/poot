@@ -11,8 +11,36 @@
 use crate::Queried;
 use crate::aie::AieIsa;
 use crate::calibration::{
-    GEFORCE_MATRIX_FMA_RATE, GFX11_MATRIX_FMA_RATE, SM80_MATRIX_FMA_RATE, SM90_MATRIX_FMA_RATE,
+    GEFORCE_MATRIX_FMA_RATE, GFX11_MATRIX_FMA_RATE, GFX942_MATRIX_FMA_RATE, SM80_MATRIX_FMA_RATE,
+    SM90_MATRIX_FMA_RATE,
 };
+
+/// The AMD matrix-core instruction family `poot-codegen` lowers for an `(mcpu, wave)` pair.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AmdTensorCore {
+    /// No 16x16x16 matrix-core lowering for this target (pre-RDNA3, RDNA4 `gfx12*`, pre-CDNA3, or mismatched wave).
+    None,
+    /// RDNA3 / RDNA3.5 (`gfx11*`, wave32) 256-bit WMMA (`llvm.amdgcn.wmma.*.16x16x16.*`, [`LaneMap::Rdna3`]).
+    Rdna3Wmma,
+    /// CDNA3 (`gfx942`, wave64) MFMA (`llvm.amdgcn.mfma.f32.16x16x16{bf16.1k,f16}`, [`LaneMap::CdnaMfma`]).
+    CdnaMfma,
+}
+
+impl AmdTensorCore {
+    /// Classify an AMD gfx code and wavefront size into its lowered matrix-core family.
+    pub fn from_gfx(gfx: &str, wave: u32) -> Self {
+        let Some(suffix) = gfx.strip_prefix("gfx") else {
+            return Self::None;
+        };
+        if suffix.starts_with("11") && wave == 32 {
+            Self::Rdna3Wmma
+        } else if suffix == "942" && wave == 64 {
+            Self::CdnaMfma
+        } else {
+            Self::None
+        }
+    }
+}
 
 /// The operand dtype of a matrix fragment. The accumulator is f32 on every config.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -71,6 +99,28 @@ pub enum LaneMap {
     /// by 4 columns (`2 * tid`, `2 * tid + 1`, `2 * tid + 8`, `2 * tid + 9`), with the left half (`cols 0..8`)
     /// in accumulator elements `0..4` and the right half (`cols 8..16`) in `4..8`.
     NvptxM16N8K16,
+    /// CDNA3 (`gfx942`) MFMA 16x16x16, wave64 (`group = l / 16` in `0..4`, `rc = l % 16` in `0..16`): lane `l`
+    /// holds 4 two-byte A values `A[rc, 4 * group + i]`, 4 two-byte B values `B[4 * group + i, rc]`, and 4 f32
+    /// accumulator elements `D[4 * group + i, rc]` for `i in 0..4`.
+    CdnaMfma,
+}
+
+impl LaneMap {
+    /// Lanes in one matrix-fragment collective subgroup (`64` for wave64 CDNA MFMA, `32` for wave32 WMMA/MMA).
+    pub const fn subgroup_lanes(self) -> u32 {
+        match self {
+            Self::Rdna3 | Self::NvptxM16N8K16 => 32,
+            Self::CdnaMfma => 64,
+        }
+    }
+
+    /// Accumulator elements each lane owns of one 16x16 fragment (`4` for 64-lane CDNA MFMA, `8` for 32-lane).
+    pub const fn accumulator_elements(self) -> u32 {
+        match self {
+            Self::Rdna3 | Self::NvptxM16N8K16 => 8,
+            Self::CdnaMfma => 4,
+        }
+    }
 }
 
 /// Whether a kernel can address the elements of a fragment.
@@ -83,6 +133,26 @@ pub enum FragmentLayout {
     /// holds the fragment in vector registers and has no lanes (the AIE2p core). Elements go through one store
     /// of the fragment and a reload.
     Opaque,
+}
+
+impl FragmentLayout {
+    /// Lanes in one GPU matrix-fragment collective subgroup (`64` for `Declared(LaneMap::CdnaMfma)`, `32` for
+    /// wave32 declared and Vulkan cooperative-matrix configs).
+    pub const fn subgroup_lanes(self) -> u32 {
+        match self {
+            Self::Declared(map) => map.subgroup_lanes(),
+            Self::Opaque => 32,
+        }
+    }
+
+    /// Accumulator elements each lane owns of one 16x16 GPU fragment (`4` for `Declared(LaneMap::CdnaMfma)`, `8`
+    /// for 32-lane layouts).
+    pub const fn accumulator_elements(self) -> u32 {
+        match self {
+            Self::Declared(map) => map.accumulator_elements(),
+            Self::Opaque => 8,
+        }
+    }
 }
 
 /// The error a fragment's narrow operand rounding costs against f32 semantics: round to nearest even of one
@@ -156,12 +226,14 @@ impl FragmentConfig {
     /// No bound on the subgroups of a workgroup but its size limits.
     pub const ANY_WAVES: u32 = u32::MAX;
 
-    /// The 32-bit registers one lane holds of an A or B operand fragment, at most: a lane holds no more than one
-    /// row (A) or column (B) of the fragment's `k` two-byte values. gfx11 WMMA holds exactly that (its two
-    /// half-waves hold the same 16 values: 8 VGPRs), as does NVPTX's `wmma` m16n16k16 f16 operand (8 registers);
-    /// an opaque layout that spreads the fragment wider holds fewer.
+    /// The 32-bit registers one lane holds of an A or B operand fragment, at most: gfx11 WMMA holds 16 two-byte
+    /// values (8 VGPRs), CDNA3 wave64 MFMA holds 4 two-byte values (2 VGPRs) with zero cross-lane replication, and
+    /// an opaque layout is bounded by `k * 2 / 4`.
     pub const fn operand_registers(&self) -> u32 {
-        self.shape.k * 2 / 4
+        match self.layout {
+            FragmentLayout::Declared(LaneMap::CdnaMfma) => 2,
+            _ => self.shape.k * 2 / 4,
+        }
     }
 
     /// A 16x16x16 config of `dtype` held across `subgroup` lanes, `waves` of them at most per workgroup.
@@ -306,31 +378,43 @@ impl MatrixUnits {
         }
     }
 
-    /// An AMD GPU by its gfx code: gfx11 (RDNA3 and 3.5) has WMMA 16x16x16 in bf16 and f16 with a known lane
-    /// map across 32 lanes. gfx12 packs fragments differently and CDNA is MFMA; neither has a lane map or a
-    /// lowering yet, and an unrecognized code is no unit rather than a guessed one.
+    /// An AMD GPU by its gfx code and wavefront size:
+    /// - `gfx11*` (RDNA3 / 3.5) at wave32 has WMMA 16x16x16 in bf16, f16 and int8 with [`LaneMap::Rdna3`].
+    /// - `gfx942` (CDNA3, MI300X) at wave64 has MFMA 16x16x16 in bf16 and f16 with [`LaneMap::CdnaMfma`]
+    ///   (CDNA3 replaced 16x16x16 int8 MFMA with 16x16x32, so `int8_m16n16k16` stays `None`).
+    /// - `gfx12*` (RDNA4), older CDNA (`gfx90a`), and unrecognized or mismatched-wavefront targets report `NONE`.
     pub fn amd(gfx: &str, wave: u32) -> Self {
-        let gfx11 = gfx.strip_prefix("gfx").is_some_and(|n| n.starts_with("11"));
-        if !gfx11 || wave != 32 {
-            return MatrixUnits::NONE;
+        match AmdTensorCore::from_gfx(gfx, wave) {
+            AmdTensorCore::None => MatrixUnits::NONE,
+            AmdTensorCore::Rdna3Wmma => {
+                let mut units = Self::of(FragmentDtype::ALL.map(|dtype| {
+                    FragmentConfig::m16n16k16(
+                        dtype,
+                        FragmentLayout::Declared(LaneMap::Rdna3),
+                        32,
+                        FragmentConfig::ANY_WAVES,
+                        Queried::Known(GFX11_MATRIX_FMA_RATE),
+                    )
+                }));
+                units.int8 = Some(IntFragmentConfig {
+                    shape: FragmentShape::M16N16K16,
+                    layout: FragmentLayout::Declared(LaneMap::Rdna3),
+                    subgroup: 32,
+                    waves: FragmentConfig::ANY_WAVES,
+                    fma_rate: Queried::Known(GFX11_MATRIX_FMA_RATE.saturating_mul(2)),
+                });
+                units
+            }
+            AmdTensorCore::CdnaMfma => Self::of(FragmentDtype::ALL.map(|dtype| {
+                FragmentConfig::m16n16k16(
+                    dtype,
+                    FragmentLayout::Declared(LaneMap::CdnaMfma),
+                    64,
+                    FragmentConfig::ANY_WAVES,
+                    Queried::Known(GFX942_MATRIX_FMA_RATE),
+                )
+            })),
         }
-        let mut units = Self::of(FragmentDtype::ALL.map(|dtype| {
-            FragmentConfig::m16n16k16(
-                dtype,
-                FragmentLayout::Declared(LaneMap::Rdna3),
-                32,
-                FragmentConfig::ANY_WAVES,
-                Queried::Known(GFX11_MATRIX_FMA_RATE),
-            )
-        }));
-        units.int8 = Some(IntFragmentConfig {
-            shape: FragmentShape::M16N16K16,
-            layout: FragmentLayout::Declared(LaneMap::Rdna3),
-            subgroup: 32,
-            waves: FragmentConfig::ANY_WAVES,
-            fma_rate: Queried::Known(GFX11_MATRIX_FMA_RATE.saturating_mul(2)),
-        });
-        units
     }
 
     /// An NVIDIA GPU by CUDA compute capability: sm_80 and newer have paired `mma.sync.aligned.m16n8k16`
@@ -406,8 +490,9 @@ mod tests {
         units.iter().map(|c| c.dtype).collect()
     }
 
-    /// gfx11 reports bf16, f16 and int8_m16n16k16 with the declared RDNA3 lane map; gfx12, CDNA and an unknown
-    /// code report none. Mutation: match `"12"` as well in `amd`; the gfx1201 row goes red.
+    /// gfx11 (wave32) reports bf16, f16 and int8_m16n16k16 with the declared RDNA3 lane map; gfx942 (wave64)
+    /// reports bf16 and f16 (no 16x16x16 int8) with the declared CDNA MFMA lane map; gfx12, pre-CDNA3 and
+    /// mismatched wavefronts report none. Mutation: match `"12"` as well in `amd`; the gfx1201 row goes red.
     #[test]
     fn amd_gfx11_has_declared_bf16_and_f16_and_nothing_else_has_a_unit() {
         let units = MatrixUnits::amd("gfx1151", 32);
@@ -415,7 +500,9 @@ mod tests {
         assert!(
             units
                 .iter()
-                .all(|c| c.layout == FragmentLayout::Declared(LaneMap::Rdna3) && c.subgroup == 32)
+                .all(|c| c.layout == FragmentLayout::Declared(LaneMap::Rdna3)
+                    && c.subgroup == 32
+                    && c.operand_registers() == 8)
         );
         assert_eq!(
             units.int8_m16n16k16(),
@@ -427,10 +514,29 @@ mod tests {
                 fma_rate: Queried::Known(GFX11_MATRIX_FMA_RATE * 2),
             })
         );
-        for gfx in ["gfx1201", "gfx90a", "gfx900", "gfx9"] {
-            let other = MatrixUnits::amd(gfx, 32);
-            assert!(other.is_empty(), "{gfx}");
-            assert_eq!(other.int8_m16n16k16(), None, "{gfx}");
+
+        let cdna = MatrixUnits::amd("gfx942", 64);
+        assert_eq!(dtypes(&cdna), [FragmentDtype::Bf16, FragmentDtype::F16]);
+        assert!(cdna.iter().all(|c| {
+            c.layout == FragmentLayout::Declared(LaneMap::CdnaMfma)
+                && c.subgroup == 64
+                && c.operand_registers() == 2
+                && c.fma_rate == Queried::Known(GFX942_MATRIX_FMA_RATE)
+        }));
+        assert_eq!(cdna.int8_m16n16k16(), None);
+        assert!(MatrixUnits::amd("gfx942", 32).is_empty());
+
+        for (gfx, wave) in [
+            ("gfx1201", 32),
+            ("gfx1201", 64),
+            ("gfx90a", 64),
+            ("gfx908", 64),
+            ("gfx900", 64),
+            ("gfx9", 64),
+        ] {
+            let other = MatrixUnits::amd(gfx, wave);
+            assert!(other.is_empty(), "{gfx} wave{wave}");
+            assert_eq!(other.int8_m16n16k16(), None, "{gfx} wave{wave}");
         }
         assert!(MatrixUnits::amd("gfx1151", 64).is_empty());
         assert_eq!(MatrixUnits::amd("gfx1151", 64).int8_m16n16k16(), None);

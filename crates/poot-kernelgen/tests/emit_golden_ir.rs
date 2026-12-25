@@ -682,22 +682,43 @@ fn wmma_amdgcn_emits_wmma_intrinsic() {
     );
 }
 
-/// Spec 120 SC-003: a CDNA (gfx942, MFMA) target, or any non-RDNA3 AMD family, must reject the WMMA path with a
-/// typed `Unsupported` error instead of emitting the RDNA3 intrinsic or hitting a backend "cannot select"
-/// crash. RDNA4 (gfx1201) is rejected too.
+/// Spec 120 SC-003 + POOT-127: `gfx942` wave64 lowers through the CDNA3 MFMA arm (`llvm.amdgcn.mfma.*`), while
+/// unimplemented AMD matrix-core families (`gfx90a`, `gfx1201`, `gfx906`, or `gfx942` at wave32) reject the
+/// fragment path with a typed `EmitRefusal::AmdMatrixUnit` error instead of emitting the wrong intrinsic.
 #[test]
 fn wmma_unsupported_amd_family_is_typed_error() {
-    for gfx in ["gfx942", "gfx1201", "gfx906"] {
+    let cdna_ir = emit_llvm_ir(
+        &wmma_tile("mfma_gfx942_test"),
+        CodegenTarget::AmdGcn(AmdArch::new("gfx942", 64)),
+    )
+    .expect("gfx942 wave64 emits CDNA3 MFMA IR");
+    assert!(
+        cdna_ir.contains("@llvm.amdgcn.mfma.f32.16x16x16f16("),
+        "expected CDNA3 MFMA 16x16x16f16 intrinsic: {cdna_ir}"
+    );
+    assert!(
+        cdna_ir.contains("and i32") && cdna_ir.contains(", 63"),
+        "CDNA3 MFMA load must mask 64-lane ID: {cdna_ir}"
+    );
+
+    for (gfx, wave) in [
+        ("gfx90a", 64),
+        ("gfx1201", 32),
+        ("gfx906", 64),
+        ("gfx942", 32),
+    ] {
         let body = wmma_tile("wmma_unsupported_test");
-        let target = CodegenTarget::AmdGcn(AmdArch::new(gfx, 64));
-        let err = emit_llvm_ir(&body, target)
-            .expect_err(&format!("WMMA on {gfx} must be a typed error, not IR"));
+        let target = CodegenTarget::AmdGcn(AmdArch::new(gfx, wave));
+        let err = emit_llvm_ir(&body, target).expect_err(&format!(
+            "WMMA on {gfx} wave{wave} must be a typed error, not IR"
+        ));
         assert!(
             matches!(
                 &err,
-                EmitError::Unsupported(EmitRefusal::AmdMatrixUnit { arch }) if arch.mcpu() == gfx
+                EmitError::Unsupported(EmitRefusal::AmdMatrixUnit { arch })
+                    if arch.mcpu() == gfx && arch.wave == wave
             ),
-            "the refusal must name the unsupported target {gfx}: {err:?}"
+            "the refusal must name the unsupported target {gfx} wave{wave}: {err:?}"
         );
     }
 }

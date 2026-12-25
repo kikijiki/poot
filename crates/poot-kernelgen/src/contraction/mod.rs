@@ -68,9 +68,7 @@ use poot_target::FragmentLayout;
 
 use crate::KernelGenError;
 use crate::helpers::WeightLayout;
-use crate::microtile::{
-    FRAGMENT_LANES, FragmentTile, LaneRows, MicroCols, MicroTile, StagePipeline,
-};
+use crate::microtile::{FragmentTile, LaneRows, MicroCols, MicroTile, StagePipeline};
 
 /// How a [`Schedule::Gemv`] lane reads the `unroll` activation values of a full run. Both read the same values
 /// and feed them to the same products in the same order, so the output is bit-identical; they differ only in the
@@ -662,9 +660,6 @@ pub struct RegisterTiling {
 const WAVE_GRIDS: [(u32, u32); 6] = [(1, 1), (2, 1), (1, 2), (2, 2), (4, 2), (2, 4)];
 /// The fragments a wave may accumulate along each axis.
 const WAVE_FRAGMENTS: [u32; 3] = [1, 2, 4];
-/// The f32 registers one lane of a wave holds for an accumulator fragment: the 16x16 values of its tile over the
-/// 32 lanes of the wave.
-const FRAGMENT_ACCUMULATOR_REGISTERS: u32 = 16 * 16 / FRAGMENT_LANES as u32;
 
 /// The 32-bit registers one staged run of each operand of a shape holds in a tiled round (POOT-1505), at the run
 /// every tiling of the shape stages: an activation run its loaded bits, a weight run what
@@ -852,8 +847,8 @@ impl RegisterTiling {
         }
     }
 
-    /// The fragment config `caps` offers for operands of `dtype`: a 16x16x16 multiply held across the 32 lanes of a
-    /// wave, the one shape and collective every fragment micro-tile lowers. Its layout, and the most waves of one
+    /// The fragment config `caps` offers for operands of `dtype`: a 16x16x16 multiply held across the lanes of its
+    /// subgroup (`32` on wave32 WMMA/MMA/coopmat, `64` on wave64 CDNA MFMA). Its layout, and the most waves of one
     /// workgroup.
     fn fragment_config(
         dtype: FragmentDtype,
@@ -862,8 +857,8 @@ impl RegisterTiling {
         let units = caps.matrix_units.known()?;
         let config = units.config(dtype)?;
         (config.shape == poot_target::FragmentShape::M16N16K16
-            && config.subgroup as usize == FRAGMENT_LANES)
-            .then_some((config.layout, config.waves))
+            && config.subgroup == config.layout.subgroup_lanes())
+        .then_some((config.layout, config.waves))
     }
 
     /// Every tiling [`Self::choose`] weighs for `shape` on `caps` under the register model: the tilings the device
@@ -1311,17 +1306,18 @@ impl RegisterTiling {
                     }
                     for rows in WAVE_FRAGMENTS {
                         for cols in WAVE_FRAGMENTS {
+                            let micro = MicroTile::Fragment(FragmentTile {
+                                dtype,
+                                layout,
+                                rows,
+                                cols,
+                            });
                             let cand = Self {
                                 owners_m: TileSize(waves_m),
                                 owners_n: TileSize(waves_n),
-                                micro: MicroTile::Fragment(FragmentTile {
-                                    dtype,
-                                    layout,
-                                    rows,
-                                    cols,
-                                }),
+                                micro,
                                 run,
-                                depth: FRAGMENT_LANES / 2,
+                                depth: micro.kappa(),
                                 pipeline: StagePipeline::Single,
                             };
                             if shape.admits_tile_rows(cand.output_tile().0)
@@ -1549,7 +1545,7 @@ impl RegisterTiling {
     pub(crate) fn accumulator_registers(self) -> u32 {
         match self.micro {
             MicroTile::Scalar { rows, cols } => rows.get() * cols.get(),
-            MicroTile::Fragment(tile) => tile.rows * tile.cols * FRAGMENT_ACCUMULATOR_REGISTERS,
+            MicroTile::Fragment(tile) => tile.rows * tile.cols * tile.layout.accumulator_elements(),
         }
     }
 
@@ -2055,7 +2051,7 @@ mod tests {
             RegisterTiling::tiling_of(narrow, &vulkan_caps, Feasibility::Model).expect("fragments");
         assert!(
             matches!(tiling.micro, MicroTile::Fragment(_))
-                && tiling.workgroup_lanes() > FRAGMENT_LANES,
+                && tiling.workgroup_lanes() > tiling.micro.owner_lanes(),
             "{tiling:?}"
         );
         assert_eq!(tiling.output_tile(), (128, 128), "{tiling:?}");
